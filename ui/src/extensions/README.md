@@ -79,6 +79,8 @@ export default function MyPlugin({ job }: JobPluginProps) {
 - A plugin that fails to compile or evaluate is skipped and logged in the
   browser console (`[job_plugins]`); one that throws while rendering shows the
   error in its tab.
-- `extensions/` loads after `extensions_built_in/`, so an extension can
-  replace a built-in plugin for the same type.
+- Multiple plugins may target the same process type and appear as separate
+  tabs. If any `extensions/` plugin matches a type, matching
+  `extensions_built_in/` plugins are replaced.
+- `extensions/` loads after `extensions_built_in/`.
 - Type check: `cd ui && npm run check_extensions`.

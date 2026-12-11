@@ -3,7 +3,7 @@
 import { useState, use } from 'react';
 import { FaChevronLeft } from 'react-icons/fa';
 
-import { MdDashboard, MdImage, MdShowChart, MdCode, MdExtension, MdNotes, MdPhotoLibrary, MdInsights } from 'react-icons/md';
+import { MdDashboard, MdImage, MdShowChart, MdCode, MdExtension, MdNotes } from 'react-icons/md';
 
 import { Button } from '@headlessui/react';
 import { TopBar, MainContent } from '@/components/layout';
@@ -14,28 +14,28 @@ import { redirect } from 'next/navigation';
 import JobActionBar from '@/components/JobActionBar';
 import JobConfigViewer from '@/components/JobConfigViewer';
 import JobLossGraph from '@/components/JobLossGraph';
-import LiveBatchPage from '@/components/LiveBatchPage';
 import JobPlugin from '@/components/JobPlugin';
 import JobNotes from '@/components/JobNotes';
-import JobInsights from '@/components/JobInsights';
 import ImageProfileModal from '@/components/ImageProfileModal';
 import { Job } from '@prisma/client';
-import { useJobPlugin } from '@/extensions/jobPlugins';
+import { useJobPlugins } from '@/extensions/jobPlugins';
+import type { JobPlugin as JobPluginDefinition } from '@/extensions/jobPlugins';
 
-type PageKey = 'overview' | 'samples' | 'live_batch' | 'insights' | 'config' | 'loss_log' | 'notes' | 'plugin';
+type PageKey = 'overview' | 'samples' | 'config' | 'loss_log' | 'notes' | `extension:${string}`;
 
 interface Page {
   name: string;
   value: PageKey;
   icon: React.ComponentType<{ className?: string }>;
-  component: React.ComponentType<{ job: Job }>;
+  component?: React.ComponentType<{ job: Job }>;
+  plugin?: JobPluginDefinition;
   menuItem?: React.ComponentType<{ job?: Job | null }> | null;
   mainCss?: string;
   mainStyle?: React.CSSProperties;
   jobTypes?: string[]; // if specified, only show this page for these job types
 }
 
-const pages: Page[] = [
+const builtInPages: Page[] = [
   {
     name: 'Overview',
     value: 'overview',
@@ -61,22 +61,6 @@ const pages: Page[] = [
     jobTypes: ['train'],
   },
   {
-    name: 'Live Batch',
-    value: 'live_batch',
-    icon: MdPhotoLibrary,
-    component: LiveBatchPage,
-    mainCss: 'pt-24 pb-4',
-    jobTypes: ['train'],
-  },
-  {
-    name: 'Insights',
-    value: 'insights',
-    icon: MdInsights,
-    component: JobInsights,
-    mainCss: 'pt-24 pb-4',
-    jobTypes: ['train'],
-  },
-  {
     name: 'Config File',
     value: 'config',
     icon: MdCode,
@@ -90,15 +74,6 @@ const pages: Page[] = [
     component: JobNotes,
     mainCss: 'pt-24 pb-4',
   },
-  {
-    name: 'Plugin',
-    value: 'plugin',
-    icon: MdExtension,
-    component: JobPlugin,
-    mainCss: 'pt-[80px] px-0 pb-0',
-    // px-0 loses to the container's own sm:px-4, the plugin gets the full width
-    mainStyle: { paddingLeft: 0, paddingRight: 0 },
-  },
 ];
 
 export default function JobPage({ params }: { params: { jobID: string } }) {
@@ -106,9 +81,17 @@ export default function JobPage({ params }: { params: { jobID: string } }) {
   const jobID = usableParams.jobID;
   const { job, status, refreshJob } = useJob(jobID, 5000);
   const [pageKey, setPageKey] = useState<PageKey>('overview');
-  // the job's extension package ships a plugin.tsx; show its tab
-  const plugin = useJobPlugin(job, true);
-
+  const plugins = useJobPlugins(job, true);
+  const pluginPages: Page[] = plugins.map(plugin => ({
+    name: plugin.info.name || 'Plugin',
+    value: `extension:${plugin.id}`,
+    icon: MdExtension,
+    plugin,
+    mainCss: 'pt-[80px] px-0 pb-0',
+    // px-0 loses to the container's own sm:px-4, the plugin gets the full width
+    mainStyle: { paddingLeft: 0, paddingRight: 0 },
+  }));
+  const pages = [...builtInPages.slice(0, 3), ...pluginPages, ...builtInPages.slice(3)];
   const page = pages.find(p => p.value === pageKey);
 
   const jobType = job?.job_type || 'unknown';
@@ -152,7 +135,11 @@ export default function JobPage({ params }: { params: { jobID: string } }) {
         {job && (
           <>
             {pages.map(page => {
+              if (page.plugin) {
+                return page.value === pageKey ? <JobPlugin key={page.value} job={job} plugin={page.plugin} /> : null;
+              }
               const Component = page.component;
+              if (!Component) return null;
               return page.value === pageKey ? <Component key={page.value} job={job} /> : null;
             })}
           </>
@@ -165,10 +152,6 @@ export default function JobPage({ params }: { params: { jobID: string } }) {
           if (page.jobTypes && !page.jobTypes.includes(jobType)) {
             return null;
           }
-          if (page.value === 'plugin' && !plugin) {
-            return null;
-          }
-          const name = page.value === 'plugin' ? plugin?.info.name || page.name : page.name;
           return (
             <Button
               key={page.value}
@@ -176,7 +159,7 @@ export default function JobPage({ params }: { params: { jobID: string } }) {
               className={`flex-1 sm:flex-initial justify-center px-2 sm:px-4 py-1 h-8 flex items-center gap-1.5 sm:flex-shrink-0 ${page.value === pageKey ? 'bg-gray-300 dark:bg-gray-700 text-white' : ''}`}
             >
               <page.icon className="text-sm" />
-              <span className="hidden sm:inline">{name}</span>
+              <span className="hidden sm:inline">{page.name}</span>
             </Button>
           );
         })}

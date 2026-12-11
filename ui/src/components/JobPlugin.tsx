@@ -2,10 +2,11 @@
 
 import React from 'react';
 import { Job } from '@prisma/client';
-import { useJobPlugin } from '@/extensions/jobPlugins';
+import type { JobPlugin as JobPluginDefinition } from '@/extensions/jobPlugins';
 
 interface JobPluginProps {
   job: Job;
+  plugin: JobPluginDefinition;
 }
 
 // a plugin is extension code loaded at runtime: show its crash instead of taking the page down
@@ -33,13 +34,7 @@ class PluginErrorBoundary extends React.Component<{ children: React.ReactNode },
   }
 }
 
-export default function JobPlugin({ job }: JobPluginProps) {
-  const plugin = useJobPlugin(job);
-
-  if (!plugin) {
-    return <p className="p-4">No plugin for this job</p>;
-  }
-
+export default function JobPlugin({ job, plugin }: JobPluginProps) {
   const Component = plugin.component;
   // the plugin gets the whole area under the bars to fill
   // 80px = top bar (48px) + tab bar (32px)

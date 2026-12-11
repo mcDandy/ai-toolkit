@@ -73,6 +73,8 @@ const LAZY: { [name: string]: () => Promise<any> } = {
   '@/hooks/useSampleImages': () => import('@/hooks/useSampleImages'),
   '@/utils/jobs': () => import('@/utils/jobs'),
   '@/components/formInputs': () => import('@/components/formInputs'),
+  '@/components/JobInsights': () => import('@/components/JobInsights'),
+  '@/components/LiveBatchPage': () => import('@/components/LiveBatchPage'),
 };
 
 interface PluginModule {
@@ -166,22 +168,32 @@ export const jobProcessType = (job: Job | null | undefined): string | null => {
   }
 };
 
-/** The plugin for a job. extensions/ loads after extensions_built_in/, so it wins. */
-export const findJobPlugin = (plugins: JobPlugin[], job: Job | null | undefined): JobPlugin | null => {
+/** All plugins for a job. Extensions can replace built-in plugins for a type. */
+export const findJobPlugins = (plugins: JobPlugin[], job: Job | null | undefined): JobPlugin[] => {
   const type = jobProcessType(job);
-  if (type == null) return null;
-  let found: JobPlugin | null = null;
-  for (const plugin of plugins) if (plugin.info.types.includes(type)) found = plugin;
-  return found;
+  if (type == null) return [];
+  const matches = plugins.filter(plugin => plugin.info.types.includes(type));
+  const extensionMatches = matches.filter(plugin => plugin.id.startsWith('extensions/'));
+  return extensionMatches.length ? extensionMatches : matches;
 };
 
-/** The plugin for a job, or null. `refresh` re-reads the plugin files on
- * mount (server side is mtime-cached); the job page does that once and the
- * tab itself just reads the result. */
-export const useJobPlugin = (job: Job | null | undefined, refresh = false): JobPlugin | null => {
+/** The plugin for a job. extensions/ loads after extensions_built_in/, so it wins. */
+export const findJobPlugin = (plugins: JobPlugin[], job: Job | null | undefined): JobPlugin | null => {
+  const matches = findJobPlugins(plugins, job);
+  return matches.length ? matches[matches.length - 1] : null;
+};
+
+/** Plugins for a job. `refresh` re-reads the plugin files on mount. */
+export const useJobPlugins = (job: Job | null | undefined, refresh = false): JobPlugin[] => {
   const [current] = state.use();
   useEffect(() => {
     if (refresh) loadJobPlugins();
   }, [refresh]);
-  return findJobPlugin(current.plugins, job);
+  return findJobPlugins(current.plugins, job);
+};
+
+/** The last matching plugin, preserving the original single-plugin behavior. */
+export const useJobPlugin = (job: Job | null | undefined, refresh = false): JobPlugin | null => {
+  const plugins = useJobPlugins(job, refresh);
+  return plugins.length ? plugins[plugins.length - 1] : null;
 };
