@@ -169,6 +169,11 @@ class _Weighting:
         except Exception as e:
             print_acc(f"[adaptive_weighting] could not write weighting tables: {e}")
 
+    def close(self):
+        if self._db is not None:
+            self._db.close()
+            self._db = None
+
     # -- data collection -------------------------------------------------------
     def record(self, batch, per_sample_loss, timesteps):
         try:
@@ -330,7 +335,9 @@ class _Weighting:
                 continue
             st = self._state.get(item.path)
             mult = st.get('multiplier', 1.0) if st else 1.0
-            base = getattr(getattr(item, 'dataset_config', None), 'loss_multiplier', 1.0) or 1.0
+            base = getattr(getattr(item, 'dataset_config', None), 'loss_multiplier', 1.0)
+            if base is None:
+                base = 1.0
             item.loss_multiplier = base * float(mult)
 
     def step(self, trainer):
@@ -409,7 +416,15 @@ def _get(trainer):
     if w is None:
         w = _Weighting(trainer)
         trainer._adaptive_weighting = w
+        trainer.logger._adaptive_weighting = w
     return w if w.enabled else None
+
+
+def _on_log_finish(logger):
+    weighting = getattr(logger, '_adaptive_weighting', None)
+    if weighting is not None:
+        weighting.close()
+        logger._adaptive_weighting = None
 
 
 def _on_per_sample_loss(trainer, batch, per_sample_loss, timesteps):
@@ -434,3 +449,5 @@ def apply():
                           name='adaptive_weighting.record')
     train_hooks.subscribe('step_end', _on_step_end,
                           name='adaptive_weighting.evaluate')
+    train_hooks.subscribe('log_finish', _on_log_finish,
+                          name='adaptive_weighting.close')
