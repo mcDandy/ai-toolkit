@@ -8,7 +8,6 @@ import { MdDashboard, MdImage, MdShowChart, MdCode, MdExtension, MdNotes, MdPhot
 import { Button } from '@headlessui/react';
 import { TopBar, MainContent } from '@/components/layout';
 import useJob from '@/hooks/useJob';
-import usePollLoop from '@/hooks/usePollLoop';
 import SampleImages, { SampleImagesMenu } from '@/components/SampleImages';
 import JobOverview from '@/components/JobOverview';
 import { redirect } from 'next/navigation';
@@ -21,7 +20,7 @@ import JobNotes from '@/components/JobNotes';
 import JobInsights from '@/components/JobInsights';
 import ImageProfileModal from '@/components/ImageProfileModal';
 import { Job } from '@prisma/client';
-import { apiClient } from '@/utils/api';
+import { useJobPlugin } from '@/extensions/jobPlugins';
 
 type PageKey = 'overview' | 'samples' | 'live_batch' | 'insights' | 'config' | 'loss_log' | 'notes' | 'plugin';
 
@@ -32,6 +31,7 @@ interface Page {
   component: React.ComponentType<{ job: Job }>;
   menuItem?: React.ComponentType<{ job?: Job | null }> | null;
   mainCss?: string;
+  mainStyle?: React.CSSProperties;
   jobTypes?: string[]; // if specified, only show this page for these job types
 }
 
@@ -96,6 +96,8 @@ const pages: Page[] = [
     icon: MdExtension,
     component: JobPlugin,
     mainCss: 'pt-[80px] px-0 pb-0',
+    // px-0 loses to the container's own sm:px-4, the plugin gets the full width
+    mainStyle: { paddingLeft: 0, paddingRight: 0 },
   },
 ];
 
@@ -104,19 +106,8 @@ export default function JobPage({ params }: { params: { jobID: string } }) {
   const jobID = usableParams.jobID;
   const { job, status, refreshJob } = useJob(jobID, 5000);
   const [pageKey, setPageKey] = useState<PageKey>('overview');
-  const [hasPlugin, setHasPlugin] = useState(false);
-
-  // poll for plugin.html in the job folder; show the Plugin tab if it exists
-  usePollLoop(
-    () =>
-      apiClient
-        .get(`/api/jobs/${jobID}/plugin?check=1`)
-        .then(res => res.data)
-        .then(data => setHasPlugin(!!data.exists))
-        .catch(() => {}),
-    5000,
-    [jobID],
-  );
+  // the job's extension package ships a plugin.tsx; show its tab
+  const plugin = useJobPlugin(job, true);
 
   const page = pages.find(p => p.value === pageKey);
 
@@ -155,7 +146,7 @@ export default function JobPage({ params }: { params: { jobID: string } }) {
           />
         )}
       </TopBar>
-      <MainContent className={pages.find(page => page.value === pageKey)?.mainCss}>
+      <MainContent className={page?.mainCss} style={page?.mainStyle}>
         {status === 'loading' && job == null && <p>Loading...</p>}
         {status === 'error' && job == null && <p>Error fetching job</p>}
         {job && (
@@ -174,9 +165,10 @@ export default function JobPage({ params }: { params: { jobID: string } }) {
           if (page.jobTypes && !page.jobTypes.includes(jobType)) {
             return null;
           }
-          if (page.value === 'plugin' && !hasPlugin) {
+          if (page.value === 'plugin' && !plugin) {
             return null;
           }
+          const name = page.value === 'plugin' ? plugin?.info.name || page.name : page.name;
           return (
             <Button
               key={page.value}
@@ -184,7 +176,7 @@ export default function JobPage({ params }: { params: { jobID: string } }) {
               className={`flex-1 sm:flex-initial justify-center px-2 sm:px-4 py-1 h-8 flex items-center gap-1.5 sm:flex-shrink-0 ${page.value === pageKey ? 'bg-gray-300 dark:bg-gray-700 text-white' : ''}`}
             >
               <page.icon className="text-sm" />
-              <span className="hidden sm:inline">{page.name}</span>
+              <span className="hidden sm:inline">{name}</span>
             </Button>
           );
         })}
