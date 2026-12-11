@@ -282,6 +282,7 @@ export default function CurrentBatchViewer({ job }: Props) {
 
   const sliderMax = range.max_step ?? 0;
   const sliderMin = range.min_step ?? 0;
+  const displayedStep = viewingHistory ? historyStep : status.step;
 
   return (
     <div className="bg-gray-900 rounded-xl shadow-lg overflow-hidden border border-gray-800 flex flex-col h-full">
@@ -291,11 +292,8 @@ export default function CurrentBatchViewer({ job }: Props) {
             className={`h-2 w-2 rounded-full ${isTraining && !viewingHistory && !isStale ? 'bg-green-400' : 'bg-gray-500'}`}
           />
           <h2 className="text-gray-100 text-sm font-medium">{viewingHistory ? 'Step history' : 'Current batch'}</h2>
-          {(viewingHistory || (isTraining && status.step != null)) && (
-            <span className="text-xs text-gray-400">
-              step {(viewingHistory ? historyStep : status.step)!.toLocaleString()}
-              {viewingHistory && <span className="text-gray-500"> · history</span>}
-            </span>
+          {displayedStep != null && (
+            <span className="text-xs text-gray-400">step {displayedStep.toLocaleString()}</span>
           )}
         </div>
 
