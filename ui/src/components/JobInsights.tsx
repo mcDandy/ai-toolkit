@@ -51,6 +51,7 @@ interface MapSample {
   y: number;
   base_drift: number;
   nearest_dataset_idx?: number;
+  nearest_dataset_path?: string;
   nearest_similarity?: number;
 }
 
@@ -1848,7 +1849,11 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
           </thead>
           <tbody>
             {current.map(s => {
-              const nearest = s.nearest_dataset_idx != null ? data.dataset[s.nearest_dataset_idx] : null;
+              const nearest =
+                (s.nearest_dataset_path
+                  ? data.dataset.find(item => item.path === s.nearest_dataset_path)
+                  : undefined) ??
+                (s.nearest_dataset_idx != null ? data.dataset[s.nearest_dataset_idx] : null);
               const sim = s.nearest_similarity;
               return (
                 <tr key={s.prompt_idx} className="border-t border-gray-800">

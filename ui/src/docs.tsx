@@ -544,7 +544,9 @@ const docs: { [key: string]: ConfigDoc } = {
       <>
         At every sample step, compares the generated samples with the training images: how close each sample is to its
         nearest training image (copying), how different the samples are from each other (collapse) and how far they
-        have moved from the first samples (drift). Only image samples are used.
+        have moved from the first samples (drift). The projection axes stay fixed if the dataset changes: unchanged
+        image features are reused, changed/new images are added, and removed images are dropped. Only image samples
+        are used.
       </>
     ),
   },

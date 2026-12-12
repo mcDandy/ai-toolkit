@@ -33,6 +33,9 @@ embeddings instead (semantic, but a separate ~600 MB model).
 
 The 2D map axes are a PCA fitted once, on the dataset plus the baseline
 samples, and then kept fixed so every later step lands in the same picture.
+When the dataset changes, unchanged image features are reused, changed/new
+images are encoded, and removed images are dropped before projecting onto the
+same axes.
 """
 import glob
 import json
@@ -69,6 +72,14 @@ def _write_json(path: str, data) -> None:
 
 def _normalize(x: np.ndarray) -> np.ndarray:
     return x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
+
+
+def _file_signature(path: str) -> Optional[str]:
+    try:
+        stat = os.stat(path)
+        return f'{stat.st_size}:{stat.st_mtime_ns}'
+    except OSError:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -222,8 +233,10 @@ class EmbeddingMap:
             keep = np.linspace(0, len(paths) - 1, max_dataset_images).round().astype(int)
             paths = [paths[i] for i in keep]
         self._pending_items = [by_path[p] for p in paths]
-        # cache key: what was asked for. dataset_paths shrinks to those that had a latent
         self.requested_paths = paths
+        self.requested_signatures = {p: _file_signature(p) for p in paths}
+        self._cached_raw_by_path: Dict[str, np.ndarray] = {}
+        # dataset_paths shrinks to images that could actually be embedded
         self.dataset_paths = paths
 
         self.map_path = os.path.join(insights_dir, 'embedding_map.json')
@@ -245,26 +258,40 @@ class EmbeddingMap:
     # ------------------------------------------------------------------
 
     def _restore(self, start_step: int) -> None:
+        previous_paths = []
         if os.path.exists(self.state_path):
             try:
                 state = np.load(self.state_path, allow_pickle=False)
-                if list(state['dataset_paths']) == self.requested_paths and state['model'].item() == self.encoder.name:
-                    self.dataset_paths = list(state['kept_paths'])
-                    self.dataset_raw = state['dataset_raw']
+                if state['model'].item() == self.encoder.name:
+                    previous_paths = list(state['kept_paths'])
+                    old_raw = state['dataset_raw']
+                    if 'kept_signatures' in state:
+                        old_signatures = list(state['kept_signatures'])
+                        for path, raw, signature in zip(previous_paths, old_raw, old_signatures):
+                            current_signature = self.requested_signatures.get(path)
+                            if current_signature is not None and signature == current_signature:
+                                self._cached_raw_by_path[path] = raw
                     if state['mean'].size:
                         self.feat_mu, self.feat_sigma = state['feat_mu'], state['feat_sigma']
                         self.mean, self.comps = state['mean'], state['comps']
-                        self.dataset_emb = self._to_emb(self.dataset_raw)
-                    for i, e in zip(state['base_idx'].tolist(), state['base_emb']):
-                        self.base_emb[int(i)] = e
+                        if self.comps.ndim == 2:
+                            for i, e in zip(state['base_idx'].tolist(), state['base_emb']):
+                                self.base_emb[int(i)] = e
             except Exception as e:
                 print(f"[training_insights] ignoring unreadable embedding cache: {e}")
+        self._pending_items = [
+            item for item in self._pending_items if item.path not in self._cached_raw_by_path
+        ]
         if os.path.exists(self.map_path) and self.mean is not None:
             try:
                 with open(self.map_path) as f:
                     data = json.load(f)
                 self.samples = [s for s in data.get('samples', []) if s['step'] <= start_step]
                 self.metrics = [m for m in data.get('metrics', []) if m['step'] <= start_step]
+                for sample in self.samples:
+                    idx = sample.pop('nearest_dataset_idx', None)
+                    if idx is not None and 0 <= idx < len(previous_paths):
+                        sample['nearest_dataset_path'] = previous_paths[idx]
             except Exception:
                 pass
 
@@ -276,6 +303,7 @@ class EmbeddingMap:
             model=np.array(self.encoder.name),
             dataset_paths=np.array(self.requested_paths),
             kept_paths=np.array(self.dataset_paths),
+            kept_signatures=np.array([self.requested_signatures.get(p) or '' for p in self.dataset_paths]),
             dataset_raw=self.dataset_raw,
             feat_mu=self.feat_mu if self.feat_mu is not None else empty,
             feat_sigma=self.feat_sigma if self.feat_sigma is not None else empty,
@@ -326,13 +354,33 @@ class EmbeddingMap:
         sample_raw = np.stack([r for _, r in kept]).astype(np.float32)
 
         if self.dataset_raw is None:
-            print(f"[training_insights] embedding {len(self._pending_items)} dataset images for the dataset map...")
-            rows = self.encoder.embed_dataset(self._pending_items)
-            good = [(p, r) for p, r in zip(self.dataset_paths, rows) if r is not None and len(r) == dim]
+            if self._pending_items:
+                print(f"[training_insights] embedding {len(self._pending_items)} dataset images for the dataset map...")
+                rows = self.encoder.embed_dataset(self._pending_items)
+            else:
+                rows = []
+            new_raw = {
+                item.path: r for item, r in zip(self._pending_items, rows)
+                if r is not None and len(r) == dim
+            }
+            raw_by_path = {
+                **{p: r for p, r in self._cached_raw_by_path.items() if len(r) == dim},
+                **new_raw,
+            }
+            good = [(p, raw_by_path[p]) for p in self.requested_paths if p in raw_by_path]
             self.dataset_paths = [p for p, _ in good]
             self.dataset_raw = np.stack([r for _, r in good]).astype(np.float32) if good \
                 else np.zeros((0, dim), np.float32)
         self._pending_items = []
+
+        if self.mean is not None and (
+            self.mean.size != dim or self.comps is None or self.comps.ndim != 2 or self.comps.shape[1] != dim
+        ):
+            print("[training_insights] embedding dimensions changed; refitting the dataset map")
+            self.feat_mu = self.feat_sigma = self.mean = self.comps = None
+            self.base_emb.clear()
+            self.samples.clear()
+            self.metrics.clear()
 
         if self.mean is None:
             # one-time fit: feature standardisation, then the 2D map axes
@@ -346,8 +394,8 @@ class EmbeddingMap:
             if comps.shape[0] < 2:
                 comps = np.concatenate([comps, np.zeros((2 - comps.shape[0], fit.shape[1]), np.float32)])
             self.comps = comps.astype(np.float32)
-            self.dataset_emb = self._to_emb(self.dataset_raw) if len(self.dataset_raw) else \
-                np.zeros((0, dim), np.float32)
+        self.dataset_emb = self._to_emb(self.dataset_raw) if len(self.dataset_raw) else \
+            np.zeros((0, dim), np.float32)
 
         sample_emb = self._to_emb(sample_raw)
         for (i, _), e in zip(files, sample_emb):
@@ -374,6 +422,7 @@ class EmbeddingMap:
             if sim is not None:
                 j = int(sim[row].argmax())
                 entry['nearest_dataset_idx'] = j
+                entry['nearest_dataset_path'] = self.dataset_paths[j]
                 entry['nearest_similarity'] = float(sim[row, j])
             self.samples.append(entry)
 
