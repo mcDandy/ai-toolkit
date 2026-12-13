@@ -82,7 +82,10 @@ class _Weighting:
         conf.update(trainer.get_conf('weighting', {}) or {})
         self.conf = conf
         self.enabled = bool(conf['enabled'])
-        # persistence lives in the loss_log.db written by live_learning_monitor
+        # persistence lives in the weighting_* tables inside the job's
+        # loss_log.db; we write through the logger's single connection to that
+        # file instead of opening a connection of our own
+        self._logger = trainer.logger
         self.db_path = getattr(trainer.logger, 'log_file', None)
         self._db = None
         self._trainer = trainer
@@ -95,31 +98,32 @@ class _Weighting:
         self._state = {}            # file path -> persisted classification
         self._next_eval = None
         self._loaded = False
+        # let the logger's single resume prune cover our history table too, so a
+        # run resumed from an earlier step does not keep rows past it
+        if hasattr(self._logger, 'register_step_table'):
+            self._logger.register_step_table('weighting_history')
 
     # -- persistence (weighting_* tables inside loss_log.db) -------------------
     def _ensure_db(self) -> bool:
         if self._db is not None:
             return True
-        if not self.db_path or not os.path.exists(self.db_path):
+        con = getattr(self._logger, 'connection', None)
+        if con is None:
             return False
-        try:
-            import sqlite3
-            con = sqlite3.connect(self.db_path, timeout=15)
-            con.execute('PRAGMA busy_timeout=15000')
-            con.execute(
-                'CREATE TABLE IF NOT EXISTS weighting_state ('
-                'file_path TEXT PRIMARY KEY, category TEXT, multiplier REAL,'
-                ' stuck INTEGER, easy_streak INTEGER, boost_streak INTEGER,'
-                ' last_mean REAL, updated_step INTEGER)')
-            con.execute(
-                'CREATE TABLE IF NOT EXISTS weighting_history ('
-                'file_path TEXT, step INTEGER, category TEXT, mult REAL)')
-            con.execute(
-                'CREATE TABLE IF NOT EXISTS weighting_meta ('
-                'key TEXT PRIMARY KEY, value TEXT)')
-            self._db = con
-        except Exception as e:
-            print_acc(f"[adaptive_weighting] could not open {self.db_path}: {e}")
+        # one writer per process for this file: DDL through the logger too, so it
+        # waits out a lock instead of failing (and never races the other writers)
+        self._db = con
+        if not self._logger.write([
+            'CREATE TABLE IF NOT EXISTS weighting_state ('
+            'file_path TEXT PRIMARY KEY, category TEXT, multiplier REAL,'
+            ' stuck INTEGER, easy_streak INTEGER, boost_streak INTEGER,'
+            ' last_mean REAL, updated_step INTEGER)',
+            'CREATE TABLE IF NOT EXISTS weighting_history ('
+            'file_path TEXT, step INTEGER, category TEXT, mult REAL)',
+            'CREATE TABLE IF NOT EXISTS weighting_meta ('
+            'key TEXT PRIMARY KEY, value TEXT)',
+        ], 'create the weighting tables'):
+            self._db = None
             return False
         if not self._loaded:
             self._loaded = self._load()
@@ -144,35 +148,34 @@ class _Weighting:
     def _save(self, step, hist_rows):
         if not self._ensure_db():
             return
-        try:
-            with self._db:
-                self._db.executemany(
-                    'INSERT INTO weighting_state VALUES (?,?,?,?,?,?,?,?)'
-                    ' ON CONFLICT(file_path) DO UPDATE SET'
-                    ' category=excluded.category, multiplier=excluded.multiplier,'
-                    ' stuck=excluded.stuck, easy_streak=excluded.easy_streak,'
-                    ' boost_streak=excluded.boost_streak,'
-                    ' last_mean=excluded.last_mean, updated_step=excluded.updated_step',
-                    [(p, s.get('category'), float(s.get('multiplier', 1.0)),
-                      int(s.get('stuck', 0)), int(s.get('easy_streak', 0)),
-                      int(s.get('boost_streak', 0)), s.get('last_mean'), step)
-                     for p, s in self._state.items()])
-                if hist_rows:
-                    self._db.executemany(
-                        'INSERT INTO weighting_history VALUES (?,?,?,?)', hist_rows)
-                self._db.execute(
-                    "INSERT OR REPLACE INTO weighting_meta VALUES ('window', ?)",
-                    (str(self.window),))
-                self._db.execute(
-                    "INSERT OR REPLACE INTO weighting_meta VALUES ('updated_step', ?)",
-                    (str(step),))
-        except Exception as e:
-            print_acc(f"[adaptive_weighting] could not write weighting tables: {e}")
+        statements = [(
+            'INSERT INTO weighting_state VALUES (?,?,?,?,?,?,?,?)'
+            ' ON CONFLICT(file_path) DO UPDATE SET'
+            ' category=excluded.category, multiplier=excluded.multiplier,'
+            ' stuck=excluded.stuck, easy_streak=excluded.easy_streak,'
+            ' boost_streak=excluded.boost_streak,'
+            ' last_mean=excluded.last_mean, updated_step=excluded.updated_step',
+            [(p, s.get('category'), float(s.get('multiplier', 1.0)),
+              int(s.get('stuck', 0)), int(s.get('easy_streak', 0)),
+              int(s.get('boost_streak', 0)), s.get('last_mean'), step)
+             for p, s in self._state.items()],
+        )]
+        if hist_rows:
+            statements.append(
+                ('INSERT INTO weighting_history VALUES (?,?,?,?)', list(hist_rows)))
+        statements += [
+            ("INSERT OR REPLACE INTO weighting_meta VALUES ('window', ?)",
+             (str(self.window),)),
+            ("INSERT OR REPLACE INTO weighting_meta VALUES ('updated_step', ?)",
+             (str(step),)),
+        ]
+        # one transaction, retried while the UI holds the db locked; a failed
+        # write is reported by the logger and simply leaves the state in memory
+        self._logger.write(statements, 'write the weighting tables')
 
     def close(self):
-        if self._db is not None:
-            self._db.close()
-            self._db = None
+        # the logger owns the shared connection and closes it
+        self._db = None
 
     # -- data collection -------------------------------------------------------
     def record(self, batch, per_sample_loss, timesteps):

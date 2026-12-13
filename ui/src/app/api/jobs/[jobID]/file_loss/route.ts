@@ -8,8 +8,10 @@ import sqlite3 from 'sqlite3';
 
 export const runtime = 'nodejs';
 
+// read-only: the trainer owns this file, a poller should never hold a
+// write-capable handle on it
 function openDb(filename: string) {
-  const db = new sqlite3.Database(filename);
+  const db = new sqlite3.Database(filename, sqlite3.OPEN_READONLY);
   db.configure('busyTimeout', 30_000);
   return db;
 }

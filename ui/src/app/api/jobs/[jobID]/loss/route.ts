@@ -10,7 +10,17 @@ import { promisify } from 'util';
 
 export const runtime = 'nodejs';
 
+// Reads go through a read-only connection: the trainer owns this file, and a
+// poller holding a write-capable handle is one more writer competing for its
+// lock (and one more connection that can block a WAL checkpoint).
 function openDb(filename: string) {
+  const db = new sqlite3.Database(filename, sqlite3.OPEN_READONLY);
+  db.configure('busyTimeout', 30_000);
+  return db;
+}
+
+// The delete-range handler is the one route here that writes to loss_log.db.
+function openWriteDb(filename: string) {
   const db = new sqlite3.Database(filename);
   db.configure('busyTimeout', 30_000);
   return db;
@@ -174,10 +184,12 @@ export async function DELETE(request: NextRequest, { params }: { params: { jobID
     return NextResponse.json({ error: 'No loss log for this job' }, { status: 404 });
   }
 
-  const db = openDb(logPath);
+  const db = openWriteDb(logPath);
 
   try {
-    await run(db, 'BEGIN;');
+    // IMMEDIATE so the write lock is taken up front instead of promoted from a
+    // read transaction, which sqlite refuses to wait on ("database is locked")
+    await run(db, 'BEGIN IMMEDIATE;');
     try {
       // The FK cascade on metrics only fires with PRAGMA foreign_keys=ON, so
       // delete metrics explicitly rather than relying on it.

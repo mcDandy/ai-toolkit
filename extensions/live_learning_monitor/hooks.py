@@ -16,15 +16,14 @@ Subscribed events:
   per_sample_loss -> append (step, file_path, loss, timestep, rel_loss, width,
                      height) rows to a `file_losses` table in the same
                      loss_log.db UILogger writes steps/metrics to
-  log_commit      -> prune rows from a prior run past the resume step, once
-  log_finish      -> flush and close our writer
+  log_finish      -> flush our writer
 
-The per-file loss table intentionally does NOT reuse UILogger's own
-buffering/connection (self._con, self._pending_metrics, etc.) — those are
-private implementation details of a class we don't own and could change shape
-upstream. Instead it opens its own connection to the same file and manages its
-own small buffer, so it has nothing to keep in sync with UILogger's internals
-beyond the log_file path and the commit boundary.
+The rows go through UILogger's single connection to loss_log.db
+(logger.connection / logger.write()) instead of a connection of our own, and the
+"prune future steps on resume" pass lives in UILogger itself: it covers every
+step-keyed table in the db, ours included, once we register_step_table() there.
+One writer per process is what keeps lock contention with the UI's polling down
+to one. The buffering stays ours; only the file and connection are shared.
 
 This module is imported (and apply() runs) before any training starts: every
 UI-created job is `job: extension`, which imports every package under
@@ -32,7 +31,6 @@ extensions/ during ExtensionJob.__init__.
 """
 import json
 import os
-import sqlite3
 import time
 
 import torch
@@ -149,8 +147,10 @@ def _on_step_end(trainer, batch_list, loss_dict):
 # ---------------------------------------------------------------------------
 
 class _FileLossWriter:
-    def __init__(self, log_file: str, norm, flush_every_n: int = 256, flush_every_secs: float = 0.25):
-        self.log_file = log_file
+    def __init__(self, logger, norm, flush_every_n: int = 256, flush_every_secs: float = 0.25):
+        # the run's UILogger: owns the db path and the one connection to it
+        self.logger = logger
+        self.log_file = logger.log_file
         self._con = None
         self._pending = []  # (step, file_path, loss, timestep, rel_loss, width, height)
         # shared with training_insights (toolkit.util.noise_normalizer); this
@@ -163,34 +163,33 @@ class _FileLossWriter:
         self._flush_every_n = flush_every_n
         self._flush_every_secs = flush_every_secs
         self._last_flush = time.time()
-        # set once we've pruned a prior run's future steps on resume
-        self._pruned = False
 
     def _ensure_conn(self):
         if self._con is not None:
             return
-        parent = os.path.dirname(os.path.abspath(self.log_file))
-        if parent and not os.path.exists(parent):
-            os.makedirs(parent, exist_ok=True)
-        self._con = sqlite3.connect(self.log_file, timeout=30.0, isolation_level=None)
-        self._con.execute("PRAGMA journal_mode=WAL;")
-        self._con.execute("PRAGMA busy_timeout=30000;")
-        self._con.execute("""
+        # write through the logger's connection: one writer per process for this
+        # file, instead of one per feature competing for the same db lock
+        con = self.logger.connection
+        if con is None:
+            return
+        self._con = con
+        self.logger.write(["""
             CREATE TABLE IF NOT EXISTS file_losses (
                 step       INTEGER NOT NULL,
                 file_path  TEXT NOT NULL,
                 loss       REAL,
                 PRIMARY KEY (step, file_path)
             );
-        """)
-        self._con.execute(
-            "CREATE INDEX IF NOT EXISTS idx_file_losses_path_step ON file_losses (file_path, step);"
-        )
+        """,
+            "CREATE INDEX IF NOT EXISTS idx_file_losses_path_step ON file_losses (file_path, step);",
+        ], 'create the file_losses table')
         # databases from before timesteps were recorded
         columns = {row[1] for row in self._con.execute("PRAGMA table_info(file_losses);")}
-        for column, kind in (('timestep', 'REAL'), ('rel_loss', 'REAL'), ('width', 'INTEGER'), ('height', 'INTEGER')):
-            if column not in columns:
-                self._con.execute(f"ALTER TABLE file_losses ADD COLUMN {column} {kind};")
+        self.logger.write([
+            f"ALTER TABLE file_losses ADD COLUMN {column} {kind};"
+            for column, kind in (('timestep', 'REAL'), ('rel_loss', 'REAL'), ('width', 'INTEGER'), ('height', 'INTEGER'))
+            if column not in columns
+        ], 'add the newer file_losses columns')
         # seed the noise normaliser from the latest rows so a resumed run
         # doesn't spend its first steps warming up again
         rows = self._con.execute(
@@ -224,16 +223,17 @@ class _FileLossWriter:
     def flush(self):
         if not self._pending or self._con is None:
             return
-        self._con.execute("BEGIN;")
-        self._con.executemany(
+        wrote = self.logger.write([(
             "INSERT INTO file_losses(step, file_path, loss, timestep, rel_loss, width, height) "
             "VALUES(?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(step, file_path) DO UPDATE SET "
             "loss=excluded.loss, timestep=excluded.timestep, rel_loss=excluded.rel_loss, "
             "width=excluded.width, height=excluded.height;",
-            self._pending,
-        )
-        self._con.execute("COMMIT;")
+            list(self._pending),
+        )], 'write the per-file losses')
+        if not wrote:
+            # stay buffered and try again on the next commit
+            return
         self._pending.clear()
         self._last_flush = time.time()
 
@@ -248,22 +248,18 @@ class _FileLossWriter:
             out[path] = {**row, 'difficulty': d[0] / d[1] if d and d[1] else None}
         return out
 
-    def prune_future_steps(self, current_step: int):
-        self._ensure_conn()
-        self._con.execute("DELETE FROM file_losses WHERE step > ?;", (current_step,))
-
     def close(self):
+        # flush our rows; the logger owns the connection and closes it
         self.flush()
-        if self._con is not None:
-            self._con.close()
-            self._con = None
 
 
 def _get_writer(logger) -> _FileLossWriter:
     writer = getattr(logger, '_live_learning_file_loss_writer', None)
     if writer is None:
-        writer = _FileLossWriter(logger.log_file, get_normalizer(logger))
+        writer = _FileLossWriter(logger, get_normalizer(logger))
         setattr(logger, '_live_learning_file_loss_writer', writer)
+        # let the logger's single resume prune cover our table too
+        logger.register_step_table('file_losses')
     return writer
 
 
@@ -288,18 +284,6 @@ def _on_per_sample_loss(trainer, batch, per_sample_loss, timesteps):
         )
 
 
-def _on_log_commit(logger, step):
-    # Mirror UILogger's own "prune future steps on resume" behavior (see
-    # UILogger.commit / _prune_future_steps) for our own table, triggered at
-    # the same point: the first commit() call of the run.
-    if step is None:
-        return
-    writer = _get_writer(logger)
-    if not writer._pruned:
-        writer._pruned = True
-        writer.prune_future_steps(int(step))
-
-
 def _on_log_finish(logger):
     writer = getattr(logger, '_live_learning_file_loss_writer', None)
     if writer is not None:
@@ -312,5 +296,4 @@ def apply():
     # training_insights subscribes to this with a lower priority so it can
     # hide caption-probe losses from us; has_listener() lets it know we exist
     train_hooks.subscribe('per_sample_loss', _on_per_sample_loss, name='live_learning_monitor.file_loss')
-    train_hooks.subscribe('log_commit', _on_log_commit, name='live_learning_monitor.prune')
     train_hooks.subscribe('log_finish', _on_log_finish, name='live_learning_monitor.close')
