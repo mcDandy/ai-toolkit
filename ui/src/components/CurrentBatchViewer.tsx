@@ -287,13 +287,15 @@ export default function CurrentBatchViewer({ job }: Props) {
   return (
     <div className="bg-gray-900 rounded-xl shadow-lg overflow-hidden border border-gray-800 flex flex-col h-full">
       <div className="bg-gray-800 px-4 py-3 flex items-center gap-3 shrink-0">
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2 w-52 shrink-0">
           <div
             className={`h-2 w-2 rounded-full ${isTraining && !viewingHistory && !isStale ? 'bg-green-400' : 'bg-gray-500'}`}
           />
-          <h2 className="text-gray-100 text-sm font-medium">{viewingHistory ? 'Step history' : 'Current batch'}</h2>
+          <h2 className="text-gray-100 text-sm font-medium whitespace-nowrap">
+            {viewingHistory ? 'Step history' : 'Current batch'}
+          </h2>
           {displayedStep != null && (
-            <span className="text-xs text-gray-400">step {displayedStep.toLocaleString()}</span>
+            <span className="text-xs text-gray-400 whitespace-nowrap">step {displayedStep.toLocaleString()}</span>
           )}
         </div>
 
@@ -328,7 +330,7 @@ export default function CurrentBatchViewer({ job }: Props) {
           </div>
         )}
 
-        <span className="text-xs text-gray-500 shrink-0 ml-auto">
+        <span className="text-xs text-gray-500 w-40 shrink-0 text-right">
           {isTraining && !viewingHistory && loadStatus === 'loading' && 'Loading...'}
           {isTraining && !viewingHistory && staleSecs !== null && `updated ${staleSecs}s ago`}
         </span>
