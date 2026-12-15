@@ -12,7 +12,9 @@ Checks a few unambiguous conditions on the metrics the trackers just logged:
 
 and then, per `on_warning`:
   'save'   save a checkpoint now (a known-good point from just before things go
-           wrong); counts toward max_step_saves_to_keep like any other save
+           wrong); counts toward max_step_saves_to_keep like any other save.
+           Skipped when the trainer saves this step itself, since that run uses
+           the same path and would rewrite the file seconds later.
   'none'   only record it
 plus, when `notify_url` is set, POSTs a short text message to it (works with
 ntfy.sh topics and most webhooks). At most one action per `alert_cooldown` steps.
@@ -89,6 +91,20 @@ class Alerts:
             reasons.append(f"samples are near-copies of training images ({sim:.3f})")
         return reasons
 
+    @staticmethod
+    def _trainer_saves_this_step(trainer, step: int) -> bool:
+        """True when the trainer's own save_every checkpoint covers this step.
+        Its save runs in the same step (right after the step_end hook, or just
+        before sampling for the sample_end one) and writes the same path, so an
+        extra save here only rewrites the file we just wrote."""
+        save_every = getattr(getattr(trainer, 'save_config', None), 'save_every', None)
+        return bool(
+            save_every
+            and step % int(save_every) == 0
+            # the trainer skips its own save on the step it starts on
+            and step != getattr(trainer, 'start_step', 0)
+        )
+
     def handle(self, trainer, logs: dict) -> None:
         reasons = self.check(logs)
         if not reasons:
@@ -104,11 +120,14 @@ class Alerts:
         if acting:
             self._last_action = step
             if self.on_warning == 'save':
-                try:
-                    trainer.save(step)
-                    action = 'saved'
-                except Exception as e:
-                    action = f'save failed: {e}'
+                if self._trainer_saves_this_step(trainer, step):
+                    action = 'saved by trainer'
+                else:
+                    try:
+                        trainer.save(step)
+                        action = 'saved'
+                    except Exception as e:
+                        action = f'save failed: {e}'
             if self.notify_url:
                 self._notify(f"[{trainer.job.name}] step {step}: " + '; '.join(reasons))
                 action += ' + notified'
