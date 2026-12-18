@@ -1689,7 +1689,7 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
   const [layout, setLayout] = useState<MapLayout>('tsne');
   const [trail, setTrail] = useState(24);
   const [view, setView] = useState({ k: 1, x: 0, y: 0 });
-  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [svgEl, setSvgEl] = useState<SVGSVGElement | null>(null);
   const drag = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
   const dragged = useRef(false);
   const hasTsne = (data?.layouts ?? []).includes('tsne');
@@ -1753,9 +1753,10 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
   }, [data, layout]);
 
   // wheel zoom. React registers onWheel as a passive listener, so it goes on the
-  // node directly to keep preventDefault() from scrolling the page instead.
+  // node directly to keep preventDefault() from scrolling the page instead. The
+  // svg only exists once the poll has returned data, hence the node as a dependency.
   useEffect(() => {
-    const el = svgRef.current;
+    const el = svgEl;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -1771,16 +1772,18 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, []);
+  }, [svgEl]);
 
   const startDrag = (e: React.PointerEvent) => {
     if (view.k <= 1) return;
     dragged.current = false;
     drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+    // keep the drag alive when the pointer leaves the svg
+    e.currentTarget.setPointerCapture?.(e.pointerId);
   };
   const moveDrag = (e: React.PointerEvent) => {
     const d = drag.current;
-    const r = svgRef.current?.getBoundingClientRect();
+    const r = svgEl?.getBoundingClientRect();
     if (!d || !r || !r.width) return;
     const dx = ((e.clientX - d.x) * PW) / r.width;
     const dy = ((e.clientY - d.y) * PH) / r.height;
@@ -1897,13 +1900,14 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
       </div>
       <div className="relative w-full max-w-3xl">
         <svg
-          ref={svgRef}
+          ref={setSvgEl}
           viewBox={`0 0 ${PW} ${PH}`}
           className={classNames('w-full h-auto bg-gray-950 rounded-lg touch-none', k > 1 && 'cursor-grab')}
           onMouseLeave={() => setHover(null)}
           onPointerDown={startDrag}
           onPointerMove={moveDrag}
           onPointerUp={endDrag}
+          onPointerCancel={endDrag}
           onDoubleClick={() => setView({ k: 1, x: 0, y: 0 })}
         >
           <g transform={`translate(${view.x},${view.y}) scale(${k})`}>
