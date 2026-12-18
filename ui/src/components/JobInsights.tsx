@@ -1,7 +1,7 @@
 'use client';
 
 import { Job } from '@prisma/client';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import classNames from 'classnames';
 import { apiClient } from '@/utils/api';
 import usePollLoop from '@/hooks/usePollLoop';
@@ -49,6 +49,9 @@ interface MapSample {
   path: string;
   x: number;
   y: number;
+  // coordinates in the t-SNE layout; absent for runs from before it existed
+  tx?: number;
+  ty?: number;
   base_drift: number;
   nearest_dataset_idx?: number;
   nearest_dataset_path?: string;
@@ -58,7 +61,9 @@ interface MapSample {
 interface EmbeddingMapData {
   model: string;
   space?: 'latent' | 'clip';
-  dataset: { path: string; x: number; y: number }[];
+  // which 2D layouts the x/y (pca) and tx/ty (tsne) coordinates exist for
+  layouts?: string[];
+  dataset: { path: string; x: number; y: number; tx?: number; ty?: number }[];
   samples: MapSample[];
   // near-identical training images [i, j, similarity] (indices into dataset)
   duplicates?: [number, number, number][];
@@ -1663,11 +1668,32 @@ function difficultyColor(v: number | undefined) {
   return `hsl(200 ${Math.min(95, (1 - v) * 250)}% 62%)`;
 }
 
+// the map draws one dot per sample per step, which is a few thousand marks in a
+// 640x440 box once a run has a hundred sample steps. The trajectory line always
+// shows the whole path; only the dots get windowed, since they are what overlap.
+const TRAILS = [
+  { label: 'current step', steps: 0 },
+  { label: 'last 10 steps', steps: 9 },
+  { label: 'last 25 steps', steps: 24 },
+  { label: 'all steps', steps: Infinity },
+];
+
+type MapLayout = 'pca' | 'tsne';
+
 function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobID: string }) {
   const steps = useMemo(() => [...new Set((data?.samples ?? []).map(s => s.step))].sort((p, q) => p - q), [data]);
+  const stepPos = useMemo(() => new Map(steps.map((s, i) => [s, i])), [steps]);
   const [stepIdx, setStepIdx] = useState<number | null>(null);
   const [hover, setHover] = useState<Hover | null>(null);
   const [byDifficulty, setByDifficulty] = useState(true);
+  const [layout, setLayout] = useState<MapLayout>('tsne');
+  const [trail, setTrail] = useState(24);
+  const [view, setView] = useState({ k: 1, x: 0, y: 0 });
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const drag = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
+  const dragged = useRef(false);
+  const hasTsne = (data?.layouts ?? []).includes('tsne');
+  const shownLayout: MapLayout = hasTsne ? layout : 'pca';
   // noise-adjusted difficulty per training image (live_learning_monitor)
   const [difficulty, setDifficulty] = useState<Record<string, number>>({});
   usePollLoop(
@@ -1695,15 +1721,75 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
 
   const plot = useMemo(() => {
     if (!data || !data.samples.length) return null;
-    const xs = [...data.dataset.map(d => d.x), ...data.samples.map(s => s.x)];
-    const ys = [...data.dataset.map(d => d.y), ...data.samples.map(s => s.y)];
-    const byPrompt = new Map<number, MapSample[]>();
+    const useTsne = (data.layouts ?? []).includes('tsne') && layout === 'tsne';
+    const at = (p: { x: number; y: number; tx?: number; ty?: number }) =>
+      useTsne ? { x: p.tx, y: p.ty } : { x: p.x, y: p.y };
+    type Spot = { x: number; y: number };
+    const drawn = (p: Spot | { x?: number; y?: number }) => p.x != null && p.y != null;
+    const dataset: { path: string; i: number; x: number; y: number }[] = [];
+    data.dataset.forEach((d, i) => {
+      const c = at(d);
+      if (drawn(c)) dataset.push({ path: d.path, i, x: c.x!, y: c.y! });
+    });
+    const byPrompt = new Map<number, { s: MapSample; x: number; y: number }[]>();
     for (const s of data.samples) {
-      if (!byPrompt.has(s.prompt_idx)) byPrompt.set(s.prompt_idx, []);
-      byPrompt.get(s.prompt_idx)!.push(s);
+      const c = at(s);
+      if (!drawn(c)) continue;
+      const list = byPrompt.get(s.prompt_idx) ?? [];
+      list.push({ s, x: c.x!, y: c.y! });
+      byPrompt.set(s.prompt_idx, list);
     }
-    return { scale: makeScale(xs, ys), byPrompt };
-  }, [data]);
+    for (const list of byPrompt.values()) list.sort((a, b) => a.s.step - b.s.step);
+    const all = [...dataset, ...[...byPrompt.values()].flat()];
+    if (!all.length) return null;
+    return {
+      scale: makeScale(
+        all.map(p => p.x),
+        all.map(p => p.y),
+      ),
+      byPrompt,
+      dataset,
+    };
+  }, [data, layout]);
+
+  // wheel zoom. React registers onWheel as a passive listener, so it goes on the
+  // node directly to keep preventDefault() from scrolling the page instead.
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const r = el.getBoundingClientRect();
+      if (!r.width) return;
+      const px = ((e.clientX - r.left) / r.width) * PW;
+      const py = ((e.clientY - r.top) / r.height) * PH;
+      setView(v => {
+        const k = Math.min(12, Math.max(1, v.k * Math.exp(-e.deltaY * 0.0015)));
+        if (k <= 1.001) return { k: 1, x: 0, y: 0 };
+        return { k, x: px - ((px - v.x) / v.k) * k, y: py - ((py - v.y) / v.k) * k };
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
+
+  const startDrag = (e: React.PointerEvent) => {
+    if (view.k <= 1) return;
+    dragged.current = false;
+    drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+  };
+  const moveDrag = (e: React.PointerEvent) => {
+    const d = drag.current;
+    const r = svgRef.current?.getBoundingClientRect();
+    if (!d || !r || !r.width) return;
+    const dx = ((e.clientX - d.x) * PW) / r.width;
+    const dy = ((e.clientY - d.y) * PH) / r.height;
+    if (Math.abs(dx) + Math.abs(dy) > 3) dragged.current = true;
+    setView(v => ({ ...v, x: d.vx + dx, y: d.vy + dy }));
+  };
+  const endDrag = () => {
+    drag.current = null;
+  };
 
   if (!data || !plot || !steps.length) {
     return (
@@ -1715,10 +1801,15 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
 
   const idx = stepIdx == null || stepIdx >= steps.length ? steps.length - 1 : stepIdx;
   const step = steps[idx];
-  const { scale, byPrompt } = plot;
+  const { scale, byPrompt, dataset } = plot;
   const current = data.samples.filter(s => s.step === step);
   const pc = (i: number) => PROMPT_COLORS[i % PROMPT_COLORS.length];
   const [warnSim, badSim] = copyThresholds(data.space);
+  const k = view.k;
+  // how far back the per-step dots go, in sample steps rather than training steps
+  const maxAge = Math.max(1, Math.min(trail, idx));
+  const age = (s: number) => idx - (stepPos.get(s) ?? idx);
+  const dotAlpha = (a: number) => 0.25 + 0.65 * (1 - Math.min(a, maxAge) / maxAge);
 
   const sampleTip = (s: MapSample) => (
     <div className="space-y-1">
@@ -1746,6 +1837,50 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
           Colour training images by difficulty (blue easy · orange hard)
         </label>
       )}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs max-w-3xl">
+        {hasTsne && (
+          <div className="flex items-center gap-1">
+            <span className="text-gray-500">layout</span>
+            {(['pca', 'tsne'] as MapLayout[]).map(l => (
+              <button
+                key={l}
+                type="button"
+                onClick={() => setLayout(l)}
+                className={classNames(
+                  'px-2 py-0.5 rounded border transition-colors',
+                  shownLayout === l
+                    ? 'border-blue-500 text-blue-300 bg-blue-500/10'
+                    : 'border-gray-700 text-gray-400 hover:text-gray-200',
+                )}
+              >
+                {l === 'pca' ? 'PCA' : 't-SNE'}
+              </button>
+            ))}
+          </div>
+        )}
+        <label className="flex items-center gap-1.5 text-gray-500">
+          dots
+          <select
+            value={String(trail)}
+            onChange={e => setTrail(Number(e.target.value))}
+            className="bg-gray-900 border border-gray-700 rounded px-1 py-0.5 text-gray-300"
+          >
+            {TRAILS.map(t => (
+              <option key={t.label} value={String(t.steps)}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          type="button"
+          onClick={() => setView({ k: 1, x: 0, y: 0 })}
+          className={classNames('transition-colors', k > 1 ? 'text-gray-300 hover:text-white' : 'text-gray-600')}
+        >
+          reset zoom
+        </button>
+        <span className="text-gray-600">scroll to zoom{k > 1 ? ', drag to pan' : ''}</span>
+      </div>
       <div className="flex items-center gap-3 text-xs max-w-3xl">
         <span className="text-gray-400 shrink-0">step {step}</span>
         <input
@@ -1762,77 +1897,116 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
       </div>
       <div className="relative w-full max-w-3xl">
         <svg
+          ref={svgRef}
           viewBox={`0 0 ${PW} ${PH}`}
-          className="w-full h-auto bg-gray-950 rounded-lg"
+          className={classNames('w-full h-auto bg-gray-950 rounded-lg touch-none', k > 1 && 'cursor-grab')}
           onMouseLeave={() => setHover(null)}
+          onPointerDown={startDrag}
+          onPointerMove={moveDrag}
+          onPointerUp={endDrag}
+          onDoubleClick={() => setView({ k: 1, x: 0, y: 0 })}
         >
-          {data.dataset.map((d, i) => (
-            <circle
-              key={`d${i}`}
-              cx={scale.x(d.x)}
-              cy={scale.y(d.y)}
-              r={byDifficulty && hasDifficulty ? 4.5 : 4}
-              fill={byDifficulty && hasDifficulty ? difficultyColor(difficulty[d.path]) : '#9ca3af'}
-              fillOpacity={byDifficulty && hasDifficulty ? 0.85 : 0.35}
-              stroke={dupIdx.has(i) ? '#facc15' : '#9ca3af'}
-              strokeOpacity={dupIdx.has(i) ? 1 : 0.6}
-              className="cursor-pointer"
-              onClick={() => openImageProfile(jobID, d.path)}
-              onMouseEnter={() =>
-                setHover({
-                  x: scale.x(d.x),
-                  y: scale.y(d.y),
-                  content: (
-                    <div className="space-y-1">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={imgSrc(d.path)} alt="" className="w-32 h-32 object-contain bg-black rounded" />
-                      <div className="max-w-[8rem] truncate">{basename(d.path)}</div>
-                      {difficulty[d.path] != null && (
-                        <div className="text-gray-400">difficulty {difficulty[d.path].toFixed(2)}</div>
-                      )}
-                      {dupIdx.has(i) && <div className="text-yellow-300">has a near-duplicate</div>}
-                      <div className="text-gray-500">click for its profile</div>
-                    </div>
-                  ),
-                })
-              }
-            />
-          ))}
-          {[...byPrompt.entries()].map(([p, pts]) => {
-            const shown = pts.filter(s => s.step <= step);
-            return (
-              <g key={`p${p}`}>
-                <polyline
-                  points={shown.map(s => `${scale.x(s.x)},${scale.y(s.y)}`).join(' ')}
-                  fill="none"
-                  stroke={pc(p)}
-                  strokeOpacity={0.5}
-                  strokeWidth={1.5}
-                />
-                {shown.map(s => (
-                  <circle
-                    key={s.step}
-                    cx={scale.x(s.x)}
-                    cy={scale.y(s.y)}
-                    r={s.step === step ? 6 : 2.5}
-                    fill={pc(p)}
-                    stroke={s.step === step ? '#fff' : 'none'}
-                    strokeWidth={1.5}
-                    onMouseEnter={() => setHover({ x: scale.x(s.x), y: scale.y(s.y), content: sampleTip(s) })}
+          <g transform={`translate(${view.x},${view.y}) scale(${k})`}>
+            {dataset.map(d => (
+              <circle
+                key={`d${d.i}`}
+                cx={scale.x(d.x)}
+                cy={scale.y(d.y)}
+                r={(byDifficulty && hasDifficulty ? 4.5 : 4) / k}
+                strokeWidth={1 / k}
+                fill={byDifficulty && hasDifficulty ? difficultyColor(difficulty[d.path]) : '#9ca3af'}
+                fillOpacity={byDifficulty && hasDifficulty ? 0.85 : 0.35}
+                stroke={dupIdx.has(d.i) ? '#facc15' : '#9ca3af'}
+                strokeOpacity={dupIdx.has(d.i) ? 1 : 0.6}
+                className="cursor-pointer"
+                onClick={() => !dragged.current && openImageProfile(jobID, d.path)}
+                onMouseEnter={() =>
+                  setHover({
+                    x: scale.x(d.x) * k + view.x,
+                    y: scale.y(d.y) * k + view.y,
+                    content: (
+                      <div className="space-y-1">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img src={imgSrc(d.path)} alt="" className="w-32 h-32 object-contain bg-black rounded" />
+                        <div className="max-w-[8rem] truncate">{basename(d.path)}</div>
+                        {difficulty[d.path] != null && (
+                          <div className="text-gray-400">difficulty {difficulty[d.path].toFixed(2)}</div>
+                        )}
+                        {dupIdx.has(d.i) && <div className="text-yellow-300">has a near-duplicate</div>}
+                        <div className="text-gray-500">click for its profile</div>
+                      </div>
+                    ),
+                  })
+                }
+              />
+            ))}
+            {[...byPrompt.entries()].map(([p, pts]) => {
+              const shown = pts.filter(pt => pt.s.step <= step);
+              if (!shown.length) return null;
+              const first = shown[0];
+              const dots = shown.filter(pt => age(pt.s.step) <= trail);
+              return (
+                <g key={`p${p}`}>
+                  <polyline
+                    points={shown.map(pt => `${scale.x(pt.x)},${scale.y(pt.y)}`).join(' ')}
+                    fill="none"
+                    stroke={pc(p)}
+                    strokeOpacity={0.3}
+                    strokeWidth={1 / k}
                   />
-                ))}
-              </g>
-            );
-          })}
+                  {/* where the prompt started, before training */}
+                  {shown.length > 1 && (
+                    <circle
+                      cx={scale.x(first.x)}
+                      cy={scale.y(first.y)}
+                      r={4 / k}
+                      fill="none"
+                      stroke={pc(p)}
+                      strokeOpacity={0.7}
+                      strokeWidth={1 / k}
+                    />
+                  )}
+                  {dots.map(pt => (
+                    <circle
+                      key={pt.s.step}
+                      cx={scale.x(pt.x)}
+                      cy={scale.y(pt.y)}
+                      r={(pt.s.step === step ? 6 : 2.5) / k}
+                      fill={pc(p)}
+                      fillOpacity={pt.s.step === step ? 1 : dotAlpha(age(pt.s.step))}
+                      stroke={pt.s.step === step ? '#fff' : 'none'}
+                      strokeWidth={1.5 / k}
+                      onMouseEnter={() =>
+                        setHover({
+                          x: scale.x(pt.x) * k + view.x,
+                          y: scale.y(pt.y) * k + view.y,
+                          content: sampleTip(pt.s),
+                        })
+                      }
+                    />
+                  ))}
+                </g>
+              );
+            })}
+          </g>
         </svg>
         <Tooltip hover={hover} />
       </div>
       <p className="text-xs text-gray-500 max-w-3xl">
-        Grey = training images, colored = one line per sample prompt, from its first sample to the selected step. Axes
-        are fitted once on the dataset and the first samples, in{' '}
+        Grey = training images, colored = one line per sample prompt, from its first sample (hollow ring) to the
+        selected step. Only the recent steps keep a dot; the line always shows the whole path. Both layouts are fitted
+        once on the dataset and the first samples, in{' '}
         {data.space === 'clip'
           ? `CLIP space (${data.model}): positions reflect content.`
           : "the model's own VAE latent space (the dataset's cached latents): positions reflect layout and colour."}{' '}
+        {hasTsne && (
+          <>
+            <strong className="text-gray-400">PCA</strong> is the straight projection, so a sample that resembles
+            nothing in the dataset stays outside the cloud. <strong className="text-gray-400">t-SNE</strong> pulls the
+            cloud apart so the neighbourhoods show; samples added after the fit are dropped in beside their nearest
+            training images.
+          </>
+        )}{' '}
         Samples should move toward the grey cloud and stay spread out. Lines that all converge to one spot mean
         collapse. A sample sitting on top of a single grey point is probably a copy of that image.
       </p>

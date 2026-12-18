@@ -31,8 +31,17 @@ collapse look like anyway.
 Setting `embedding_model` to a CLIP checkpoint switches to CLIP image
 embeddings instead (semantic, but a separate ~600 MB model).
 
-The 2D map axes are a PCA fitted once, on the dataset plus the baseline
-samples, and then kept fixed so every later step lands in the same picture.
+The map is laid out twice, both times on the dataset plus the baseline samples
+and both kept fixed so every later step lands in the same picture:
+
+  pca   the 2D PCA axes, projected onto. Linear, so a sample that looks like
+        nothing in the dataset still lands outside the cloud.
+  tsne  a t-SNE layout of the same points. Nonlinear, so it pulls the cloud
+        apart and the clusters show; samples that were not part of the fit are
+        placed by their k nearest neighbours in the embedding.
+
+A sample that was not part of the fit is placed at the similarity-weighted mean
+of its nearest neighbours' coordinates in whichever layout it is dropped into.
 When the dataset changes, unchanged image features are reused, changed/new
 images are encoded, and removed images are dropped before projecting onto the
 same axes.
@@ -80,6 +89,75 @@ def _file_signature(path: str) -> Optional[str]:
         return f'{stat.st_size}:{stat.st_mtime_ns}'
     except OSError:
         return None
+
+
+def _spread(xy: np.ndarray) -> np.ndarray:
+    """Centre a layout on 0 and scale it so ~95% of the points sit inside a
+    unit radius, which keeps it on a par with the PCA coordinates."""
+    xy = xy - xy.mean(axis=0)
+    radius = float(np.percentile(np.hypot(xy[:, 0], xy[:, 1]), 95))
+    return (xy / max(radius, 1e-9)).astype(np.float32)
+
+
+def _tsne(dist_sq: np.ndarray, perplexity: float = 30.0, iters: int = 300,
+          exaggeration_until: int = 50, seed: int = 0) -> np.ndarray:
+    """Plain t-SNE on a squared-distance matrix, centred and scaled. Deterministic.
+
+    Only ever fitted once per run on the dataset plus the baseline samples (a
+    couple of thousand points at most), so the O(n^2) terms are affordable and
+    there is no Barnes-Hut tree and no scipy or sklearn dependency.
+    """
+    n = int(dist_sq.shape[0])
+    if n < 4:
+        return np.zeros((n, 2), np.float32)
+    perplexity = float(min(perplexity, max(2.0, (n - 1) / 4.0)))
+    target = np.full(n, perplexity * np.log(2.0))
+
+    # one bandwidth per point, by binary search on its conditional entropy
+    beta = np.ones(n)
+    lo, hi = np.zeros(n), np.full(n, np.inf)
+    for _ in range(60):
+        p = np.exp(-dist_sq * beta[:, None])
+        np.fill_diagonal(p, 0.0)
+        sum_p = np.maximum(p.sum(axis=1), 1e-12)
+        entropy = np.log(sum_p) + beta * (dist_sq * p).sum(axis=1) / sum_p
+        too_flat = entropy > target
+        # too flat means the answer is above beta, too peaked means below it
+        above = np.where(np.isinf(hi), beta * 2.0, (beta + hi) / 2)
+        below = (beta + lo) / 2
+        current = beta
+        beta = np.where(too_flat, above, below)
+        hi = np.where(too_flat, current, hi)
+        lo = np.where(too_flat, lo, current)
+    P = np.exp(-dist_sq * beta[:, None])
+    np.fill_diagonal(P, 0.0)
+    P = np.maximum(P, 1e-12)
+    P = P / P.sum(axis=1, keepdims=True)
+    P = (P + P.T) / (2.0 * n)
+    P = P / P.sum()
+
+    rng = np.random.default_rng(seed)
+    y = rng.standard_normal((n, 2)) * 1e-2
+    vel = np.zeros_like(y)
+    gains = np.ones_like(y)
+    momentum, lr = 0.5, 200.0
+    pe = P * 4.0
+    for it in range(iters):
+        if it == exaggeration_until:
+            pe, momentum = P, 0.8
+        dy = y[:, None, :] - y[None, :, :]
+        q = 1.0 / (1.0 + (dy * dy).sum(axis=-1))
+        np.fill_diagonal(q, 0.0)
+        q /= max(q.sum(), 1e-12)
+        grad = 4.0 * ((pe - q)[..., None] * dy).sum(axis=1)
+        lagging = np.sign(grad) != np.sign(vel)
+        gains[lagging] += 0.2
+        gains[~lagging] *= 0.8
+        np.maximum(gains, 0.05, out=gains)
+        vel = momentum * vel - lr * gains * grad
+        y += vel
+        y -= y.mean(axis=0)
+    return _spread(y)
 
 
 # ---------------------------------------------------------------------------
@@ -249,8 +327,21 @@ class EmbeddingMap:
         self.feat_sigma: Optional[np.ndarray] = None
         self.mean: Optional[np.ndarray] = None
         self.comps: Optional[np.ndarray] = None
+        # the second, nonlinear layout: the embeddings it was fitted on and its
+        # coordinates, plus the fitted coordinates of the dataset images (by
+        # path, since the dataset list itself can change between runs) and of
+        # each prompt's first sample
+        self.nl_ref: Optional[np.ndarray] = None
+        self.nl_xy: Optional[np.ndarray] = None
+        self.nl_ds_paths: List[str] = []
+        self.nl_ds_xy: Optional[np.ndarray] = None
+        self.nl_knn: int = 8
         # prompt index -> embedding of the first sample we ever saw for it
         self.base_emb: Dict[int, np.ndarray] = {}
+        # prompt index -> step that first sample was written at
+        self.base_step: Dict[int, int] = {}
+        # prompt index -> its fitted coordinate in the nonlinear layout
+        self.nl_base_xy: Dict[int, np.ndarray] = {}
         self.samples: List[dict] = []
         self.metrics: List[dict] = []
         self._restore(start_step)
@@ -277,6 +368,19 @@ class EmbeddingMap:
                         if self.comps.ndim == 2:
                             for i, e in zip(state['base_idx'].tolist(), state['base_emb']):
                                 self.base_emb[int(i)] = e
+                            if 'base_step' in state and len(state['base_step']) == len(state['base_idx']):
+                                for i, s in zip(state['base_idx'].tolist(), state['base_step'].tolist()):
+                                    self.base_step[int(i)] = int(s)
+                        if ('nl_xy' in state and state['nl_xy'].size and state['nl_ref'].size
+                                and state['nl_ref'].shape[0] == state['nl_xy'].shape[0]
+                                and state['nl_ref'].shape[1] == old_raw.shape[1]):
+                            self.nl_ref, self.nl_xy = state['nl_ref'], state['nl_xy']
+                            self.nl_ds_paths = list(state['nl_ds_paths'])
+                            self.nl_ds_xy = state['nl_ds_xy']
+                            if len(self.nl_ds_paths) != (0 if self.nl_ds_xy is None else self.nl_ds_xy.shape[0]):
+                                self.nl_ds_paths, self.nl_ds_xy = [], None
+                            for i, e in zip(state['nl_base_idx'].tolist(), state['nl_base_xy']):
+                                self.nl_base_xy[int(i)] = e
             except Exception as e:
                 print(f"[training_insights] ignoring unreadable embedding cache: {e}")
         self._pending_items = [
@@ -297,7 +401,9 @@ class EmbeddingMap:
 
     def _save_state(self) -> None:
         base_idx = sorted(self.base_emb)
+        nl_base_idx = sorted(self.nl_base_xy)
         empty = np.zeros(0, np.float32)
+        dim = self.dataset_raw.shape[1] if self.dataset_raw is not None else 0
         np.savez(
             self.state_path,
             model=np.array(self.encoder.name),
@@ -311,7 +417,15 @@ class EmbeddingMap:
             comps=self.comps if self.comps is not None else empty,
             base_idx=np.array(base_idx, dtype=np.int64),
             base_emb=np.stack([self.base_emb[i] for i in base_idx]) if base_idx
-            else np.zeros((0, self.dataset_raw.shape[1]), np.float32),
+            else np.zeros((0, dim), np.float32),
+            base_step=np.array([self.base_step.get(i, -1) for i in base_idx], dtype=np.int64),
+            nl_ref=self.nl_ref if self.nl_ref is not None else np.zeros((0, dim), np.float32),
+            nl_xy=self.nl_xy if self.nl_xy is not None else empty,
+            nl_ds_paths=np.array(self.nl_ds_paths),
+            nl_ds_xy=self.nl_ds_xy if self.nl_ds_xy is not None else np.zeros((0, 2), np.float32),
+            nl_base_idx=np.array(nl_base_idx, dtype=np.int64),
+            nl_base_xy=np.stack([self.nl_base_xy[i] for i in nl_base_idx]) if nl_base_idx
+            else np.zeros((0, 2), np.float32),
         )
 
     def _to_emb(self, raw: np.ndarray) -> np.ndarray:
@@ -333,6 +447,64 @@ class EmbeddingMap:
 
     def _project(self, emb: np.ndarray) -> np.ndarray:
         return (emb - self.mean) @ self.comps.T
+
+    def _project_nl(self, emb: np.ndarray) -> Optional[np.ndarray]:
+        """Coordinates in the nonlinear layout for embeddings that were not part
+        of the fit: the similarity-weighted mean of their nearest neighbours.
+        Sharpened so a sample sits with the images it actually resembles rather
+        than smeared across all of them."""
+        if self.nl_xy is None or self.nl_ref is None or len(self.nl_ref) == 0:
+            return None
+        k = int(min(self.nl_knn, len(self.nl_ref)))
+        sims = emb @ self.nl_ref.T
+        out = np.empty((emb.shape[0], 2), np.float32)
+        for row in range(emb.shape[0]):
+            idx = np.argpartition(-sims[row], k - 1)[:k]
+            w = np.clip(sims[row, idx], 0.0, None) ** 4
+            total = float(w.sum())
+            out[row] = (self.nl_xy[idx] * w[:, None]).sum(axis=0) / (total if total > 0 else k)
+        return out
+
+    def _dataset_nl(self, emb: np.ndarray) -> Optional[np.ndarray]:
+        """Nonlinear coordinates for the dataset: the position the layout was
+        fitted with, falling back to a kNN drop-in for images added since."""
+        if self.nl_xy is None:
+            return None
+        known = dict(zip(self.nl_ds_paths, self.nl_ds_xy))
+        missing = [i for i, p in enumerate(self.dataset_paths) if p not in known]
+        projected = self._project_nl(emb[missing]) if missing else np.zeros((0, 2), np.float32)
+        rows, j = [], 0
+        for i, p in enumerate(self.dataset_paths):
+            if p in known:
+                rows.append(known[p])
+            else:
+                rows.append(projected[j])
+                j += 1
+        return np.stack(rows).astype(np.float32) if rows else np.zeros((0, 2), np.float32)
+
+    def _fit_layout(self, fit_emb: np.ndarray, n_dataset: int, sample_prompts: List[int]) -> None:
+        """Fit the nonlinear layout once, on the same points the PCA axes get:
+        the dataset plus the first samples."""
+        n = int(fit_emb.shape[0])
+        if n < 12:
+            print('[training_insights] too few images for the t-SNE map layout')
+            return
+        started = time.time()
+        ref = fit_emb.astype(np.float32)
+        # cosine distance; the embeddings are unit length, so this is the same
+        # metric the similarity metrics use
+        dist_sq = np.maximum(0.0, 2.0 * (1.0 - np.clip(ref @ ref.T, -1.0, 1.0))).astype(np.float64)
+        try:
+            xy = _tsne(dist_sq, perplexity=float(np.clip(n / 12.0, 5.0, 25.0)))
+        except Exception as e:
+            print(f'[training_insights] t-SNE layout failed, the map keeps only the PCA view: {e}')
+            return
+        self.nl_ref, self.nl_xy = ref, xy
+        self.nl_ds_paths = list(self.dataset_paths[:n_dataset])
+        self.nl_ds_xy = xy[:n_dataset].copy()
+        for offset, i in enumerate(sample_prompts):
+            self.nl_base_xy[i] = xy[n_dataset + offset]
+        print(f'[training_insights] fitted the t-SNE map layout on {n} points in {time.time() - started:.1f}s')
 
     # ------------------------------------------------------------------
 
@@ -378,7 +550,11 @@ class EmbeddingMap:
         ):
             print("[training_insights] embedding dimensions changed; refitting the dataset map")
             self.feat_mu = self.feat_sigma = self.mean = self.comps = None
+            self.nl_ref = self.nl_xy = self.nl_ds_xy = None
+            self.nl_ds_paths = []
+            self.nl_base_xy.clear()
             self.base_emb.clear()
+            self.base_step.clear()
             self.samples.clear()
             self.metrics.clear()
 
@@ -399,7 +575,15 @@ class EmbeddingMap:
 
         sample_emb = self._to_emb(sample_raw)
         for (i, _), e in zip(files, sample_emb):
-            self.base_emb.setdefault(i, e)
+            if i not in self.base_emb:
+                self.base_emb[i] = e
+                self.base_step[i] = step
+        if self.nl_xy is None:
+            self._fit_layout(
+                np.concatenate([self.dataset_emb, sample_emb]),
+                len(self.dataset_emb),
+                [i for i, _ in files],
+            )
         self._save_state()
 
         # a restarted step overwrites its earlier entries
@@ -409,6 +593,7 @@ class EmbeddingMap:
         logs = {}
         sim = sample_emb @ self.dataset_emb.T if len(self.dataset_emb) else None
         xy = self._project(sample_emb)
+        nl = self._project_nl(sample_emb)
         for row, (i, path) in enumerate(files):
             entry = {
                 'step': step,
@@ -419,6 +604,13 @@ class EmbeddingMap:
                 'base_drift': float(1.0 - np.dot(sample_emb[row], self.base_emb[i])),
                 'control': i in controls,
             }
+            if nl is not None:
+                # a prompt's first sample kept its fitted spot in the layout;
+                # everything after it is dropped in by its nearest neighbours
+                sx, sy = self.nl_base_xy[i] if self.base_step.get(i) == step and i in self.nl_base_xy \
+                    else nl[row]
+                entry['tx'] = float(sx)
+                entry['ty'] = float(sy)
             if sim is not None:
                 j = int(sim[row].argmax())
                 entry['nearest_dataset_idx'] = j
@@ -451,14 +643,21 @@ class EmbeddingMap:
         self.samples.sort(key=lambda s: (s['step'], s['prompt_idx']))
 
         dataset_xy = self._project(self.dataset_emb) if len(self.dataset_emb) else np.zeros((0, 2))
+        dataset_nl = self._dataset_nl(self.dataset_emb)
+        dataset = []
+        for i, p in enumerate(self.dataset_paths):
+            point = {'path': p, 'x': float(dataset_xy[i, 0]), 'y': float(dataset_xy[i, 1])}
+            if dataset_nl is not None:
+                point['tx'] = float(dataset_nl[i, 0])
+                point['ty'] = float(dataset_nl[i, 1])
+            dataset.append(point)
         _write_json(self.map_path, {
             'updated_at': time.time(),
             'model': self.encoder.name,
             'space': 'latent' if isinstance(self.encoder, LatentEncoder) else 'clip',
-            'dataset': [
-                {'path': p, 'x': float(x), 'y': float(y)}
-                for p, (x, y) in zip(self.dataset_paths, dataset_xy[:, :2].tolist())
-            ],
+            # which 2D layouts the x/y (pca) and tx/ty (tsne) coordinates exist for
+            'layouts': ['pca'] + (['tsne'] if dataset_nl is not None else []),
+            'dataset': dataset,
             'samples': self.samples,
             'duplicates': self._duplicates(),
             'metrics': self.metrics,
