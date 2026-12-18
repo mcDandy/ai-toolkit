@@ -52,6 +52,8 @@ interface MapSample {
   // coordinates in the t-SNE layout; absent for runs from before it existed
   tx?: number;
   ty?: number;
+  // third PCA axis; absent for runs from before it was written
+  z?: number;
   base_drift: number;
   nearest_dataset_idx?: number;
   nearest_dataset_path?: string;
@@ -63,7 +65,7 @@ interface EmbeddingMapData {
   space?: 'latent' | 'clip';
   // which 2D layouts the x/y (pca) and tx/ty (tsne) coordinates exist for
   layouts?: string[];
-  dataset: { path: string; x: number; y: number; tx?: number; ty?: number }[];
+  dataset: { path: string; x: number; y: number; z?: number; tx?: number; ty?: number }[];
   samples: MapSample[];
   // near-identical training images [i, j, similarity] (indices into dataset)
   duplicates?: [number, number, number][];
@@ -1679,6 +1681,19 @@ const TRAILS = [
 ];
 
 type MapLayout = 'pca' | 'tsne';
+type MapAxis = 'x' | 'y' | 'z';
+type MapPoint = { x: number; y: number; z?: number };
+interface MapPanel {
+  label: string;
+  ax: MapAxis;
+  ay: MapAxis;
+  scale: ReturnType<typeof makeScale>;
+}
+
+// every point carries all the axes the file has; each panel draws one pair of them
+const axisAt = (p: MapPoint, a: MapAxis) => (a === 'x' ? p.x : a === 'y' ? p.y : (p.z ?? 0));
+const pxOf = (panel: MapPanel, p: MapPoint) => panel.scale.x(axisAt(p, panel.ax));
+const pyOf = (panel: MapPanel, p: MapPoint) => panel.scale.y(axisAt(p, panel.ay));
 
 function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | null; jobID: string; jobName: string }) {
   const steps = useMemo(() => [...new Set((data?.samples ?? []).map(s => s.step))].sort((p, q) => p - q), [data]);
@@ -1687,10 +1702,14 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
   const [hover, setHover] = useState<Hover | null>(null);
   const [byDifficulty, setByDifficulty] = useState(true);
   const [layout, setLayout] = useState<MapLayout>('tsne');
+  const [axes3, setAxes3] = useState(false);
   const [trail, setTrail] = useState(24);
   const [view, setView] = useState({ k: 1, x: 0, y: 0 });
-  const [svgEl, setSvgEl] = useState<SVGSVGElement | null>(null);
-  const drag = useRef<{ x: number; y: number; vx: number; vy: number } | null>(null);
+  const [hoverPanel, setHoverPanel] = useState(0);
+  // the wheel listener goes on the box holding the panels; it only exists once
+  // the poll has returned data, hence the node in state rather than a ref
+  const [boxEl, setBoxEl] = useState<HTMLDivElement | null>(null);
+  const drag = useRef<{ x: number; y: number; vx: number; vy: number; w: number; h: number } | null>(null);
   const dragged = useRef(false);
   const hasTsne = (data?.layouts ?? []).includes('tsne');
   const shownLayout: MapLayout = hasTsne ? layout : 'pca';
@@ -1722,48 +1741,67 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
   const plot = useMemo(() => {
     if (!data || !data.samples.length) return null;
     const useTsne = (data.layouts ?? []).includes('tsne') && layout === 'tsne';
-    const at = (p: { x: number; y: number; tx?: number; ty?: number }) =>
-      useTsne ? { x: p.tx, y: p.ty } : { x: p.x, y: p.y };
-    type Spot = { x: number; y: number };
-    const drawn = (p: Spot | { x?: number; y?: number }) => p.x != null && p.y != null;
-    const dataset: { path: string; i: number; x: number; y: number }[] = [];
+    const at = (p: MapSample | { x: number; y: number; z?: number; tx?: number; ty?: number }) =>
+      useTsne ? { x: p.tx, y: p.ty } : { x: p.x, y: p.y, z: p.z };
+    type Spot = { x?: number; y?: number; z?: number };
+    const drawn = (p: Spot) => p.x != null && p.y != null;
+    const dataset: { path: string; i: number; x: number; y: number; z?: number }[] = [];
     data.dataset.forEach((d, i) => {
       const c = at(d);
-      if (drawn(c)) dataset.push({ path: d.path, i, x: c.x!, y: c.y! });
+      if (drawn(c)) dataset.push({ path: d.path, i, x: c.x!, y: c.y!, z: c.z });
     });
-    const byPrompt = new Map<number, { s: MapSample; x: number; y: number }[]>();
+    const byPrompt = new Map<number, { s: MapSample; x: number; y: number; z?: number }[]>();
     for (const s of data.samples) {
       const c = at(s);
       if (!drawn(c)) continue;
       const list = byPrompt.get(s.prompt_idx) ?? [];
-      list.push({ s, x: c.x!, y: c.y! });
+      list.push({ s, x: c.x!, y: c.y!, z: c.z });
       byPrompt.set(s.prompt_idx, list);
     }
     for (const list of byPrompt.values()) list.sort((a, b) => a.s.step - b.s.step);
-    const all = [...dataset, ...[...byPrompt.values()].flat()];
+    const all: MapPoint[] = [...dataset, ...[...byPrompt.values()].flat()];
     if (!all.length) return null;
-    return {
-      scale: makeScale(
-        all.map(p => p.x),
-        all.map(p => p.y),
-      ),
-      byPrompt,
-      dataset,
-    };
+    return { all, byPrompt, dataset };
   }, [data, layout]);
+
+  const hasZ = useMemo(() => (data?.dataset ?? []).some(d => d.z != null), [data]);
+  const use3 = axes3 && shownLayout === 'pca' && hasZ;
+  // the third axis is worth another ~8% of the variance and often separates what
+  // looks like one blob in 2D, so offer it as a third panel rather than a rotation
+  const panels = useMemo<MapPanel[]>(() => {
+    if (!plot) return [];
+    const pairs: [MapAxis, MapAxis, string][] = use3
+      ? [
+          ['x', 'y', 'PC1 · PC2'],
+          ['x', 'z', 'PC1 · PC3'],
+          ['y', 'z', 'PC2 · PC3'],
+        ]
+      : [['x', 'y', '']];
+    return pairs.map(([ax, ay, label]) => ({
+      label,
+      ax,
+      ay,
+      scale: makeScale(
+        plot.all.map(p => axisAt(p, ax)),
+        plot.all.map(p => axisAt(p, ay)),
+      ),
+    }));
+  }, [plot, use3]);
 
   // wheel zoom. React registers onWheel as a passive listener, so it goes on the
   // node directly to keep preventDefault() from scrolling the page instead. The
-  // svg only exists once the poll has returned data, hence the node as a dependency.
+  // box only exists once the poll has returned data, hence the node as a dependency.
   useEffect(() => {
-    const el = svgEl;
+    const el = boxEl;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      const r = el.getBoundingClientRect();
-      if (!r.width) return;
-      const px = ((e.clientX - r.left) / r.width) * PW;
-      const py = ((e.clientY - r.top) / r.height) * PH;
+      // anchor on the panel under the pointer; all panels share one transform
+      const r = (e.target instanceof Element ? e.target.closest('[data-panel]') : null) ?? el;
+      const box = r.getBoundingClientRect();
+      if (!box.width) return;
+      const px = ((e.clientX - box.left) / box.width) * PW;
+      const py = ((e.clientY - box.top) / box.height) * PH;
       setView(v => {
         const k = Math.min(12, Math.max(1, v.k * Math.exp(-e.deltaY * 0.0015)));
         if (k <= 1.001) return { k: 1, x: 0, y: 0 };
@@ -1772,21 +1810,21 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [svgEl]);
+  }, [boxEl]);
 
   const startDrag = (e: React.PointerEvent) => {
     if (view.k <= 1) return;
     dragged.current = false;
-    drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+    const r = e.currentTarget.getBoundingClientRect();
+    drag.current = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y, w: r.width || 1, h: r.height || 1 };
     // keep the drag alive when the pointer leaves the svg
     e.currentTarget.setPointerCapture?.(e.pointerId);
   };
   const moveDrag = (e: React.PointerEvent) => {
     const d = drag.current;
-    const r = svgEl?.getBoundingClientRect();
-    if (!d || !r || !r.width) return;
-    const dx = ((e.clientX - d.x) * PW) / r.width;
-    const dy = ((e.clientY - d.y) * PH) / r.height;
+    if (!d) return;
+    const dx = ((e.clientX - d.x) * PW) / d.w;
+    const dy = ((e.clientY - d.y) * PH) / d.h;
     if (Math.abs(dx) + Math.abs(dy) > 3) dragged.current = true;
     setView(v => ({ ...v, x: d.vx + dx, y: d.vy + dy }));
   };
@@ -1804,7 +1842,7 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
 
   const idx = stepIdx == null || stepIdx >= steps.length ? steps.length - 1 : stepIdx;
   const step = steps[idx];
-  const { scale, byPrompt, dataset } = plot;
+  const { byPrompt, dataset } = plot;
   const current = data.samples.filter(s => s.step === step);
   const pc = (i: number) => PROMPT_COLORS[i % PROMPT_COLORS.length];
   const [warnSim, badSim] = copyThresholds(data.space);
@@ -1813,6 +1851,12 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
   const maxAge = Math.max(1, Math.min(trail, idx));
   const age = (s: number) => idx - (stepPos.get(s) ?? idx);
   const dotAlpha = (a: number) => 0.25 + 0.65 * (1 - Math.min(a, maxAge) / maxAge);
+  // the tooltip belongs to the panel it was opened in, since each panel has its
+  // own axes and its own share of the box
+  const showTip = (pi: number, panel: MapPanel, p: MapPoint, content: React.ReactNode) => {
+    setHoverPanel(pi);
+    setHover({ x: pxOf(panel, p) * k + view.x, y: pyOf(panel, p) * k + view.y, content });
+  };
 
   const sampleTip = (s: MapSample) => (
     <div className="space-y-1">
@@ -1861,6 +1905,26 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
             ))}
           </div>
         )}
+        {hasZ && shownLayout === 'pca' && (
+          <div className="flex items-center gap-1">
+            <span className="text-gray-500">axes</span>
+            {[2, 3].map(n => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => setAxes3(n === 3)}
+                className={classNames(
+                  'px-2 py-0.5 rounded border transition-colors',
+                  (n === 3) === use3
+                    ? 'border-blue-500 text-blue-300 bg-blue-500/10'
+                    : 'border-gray-700 text-gray-400 hover:text-gray-200',
+                )}
+              >
+                {n}
+              </button>
+            ))}
+          </div>
+        )}
         <label className="flex items-center gap-1.5 text-gray-500">
           dots
           <select
@@ -1898,103 +1962,112 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
           {idx + 1}/{steps.length}
         </span>
       </div>
-      <div className="relative w-full max-w-3xl">
-        <svg
-          ref={setSvgEl}
-          viewBox={`0 0 ${PW} ${PH}`}
-          className={classNames('w-full h-auto bg-gray-950 rounded-lg touch-none', k > 1 && 'cursor-grab')}
-          onMouseLeave={() => setHover(null)}
-          onPointerDown={startDrag}
-          onPointerMove={moveDrag}
-          onPointerUp={endDrag}
-          onPointerCancel={endDrag}
-          onDoubleClick={() => setView({ k: 1, x: 0, y: 0 })}
-        >
-          <g transform={`translate(${view.x},${view.y}) scale(${k})`}>
-            {dataset.map(d => (
-              <circle
-                key={`d${d.i}`}
-                cx={scale.x(d.x)}
-                cy={scale.y(d.y)}
-                r={(byDifficulty && hasDifficulty ? 4.5 : 4) / k}
-                strokeWidth={1 / k}
-                fill={byDifficulty && hasDifficulty ? difficultyColor(difficulty[d.path]) : '#9ca3af'}
-                fillOpacity={byDifficulty && hasDifficulty ? 0.85 : 0.35}
-                stroke={dupIdx.has(d.i) ? '#facc15' : '#9ca3af'}
-                strokeOpacity={dupIdx.has(d.i) ? 1 : 0.6}
-                className="cursor-pointer"
-                onClick={() => !dragged.current && openImageProfile(jobID, d.path)}
-                onMouseEnter={() =>
-                  setHover({
-                    x: scale.x(d.x) * k + view.x,
-                    y: scale.y(d.y) * k + view.y,
-                    content: (
-                      <div className="space-y-1">
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={imgSrc(d.path)} alt="" className="w-32 h-32 object-contain bg-black rounded" />
-                        <div className="max-w-[8rem] truncate">{basename(d.path)}</div>
-                        {difficulty[d.path] != null && (
-                          <div className="text-gray-400">difficulty {difficulty[d.path].toFixed(2)}</div>
-                        )}
-                        {dupIdx.has(d.i) && <div className="text-yellow-300">has a near-duplicate</div>}
-                        <div className="text-gray-500">click for its profile</div>
-                      </div>
-                    ),
-                  })
-                }
-              />
-            ))}
-            {[...byPrompt.entries()].map(([p, pts]) => {
-              const shown = pts.filter(pt => pt.s.step <= step);
-              if (!shown.length) return null;
-              const first = shown[0];
-              const dots = shown.filter(pt => age(pt.s.step) <= trail);
-              return (
-                <g key={`p${p}`}>
-                  <polyline
-                    points={shown.map(pt => `${scale.x(pt.x)},${scale.y(pt.y)}`).join(' ')}
-                    fill="none"
-                    stroke={pc(p)}
-                    strokeOpacity={0.3}
+      <div
+        ref={setBoxEl}
+        className={classNames('w-full', use3 ? 'max-w-5xl grid grid-cols-1 sm:grid-cols-3 gap-2' : 'max-w-3xl')}
+      >
+        {panels.map((panel, pi) => (
+          <div key={panel.label || 'map'} className="relative">
+            <svg
+              data-panel={pi}
+              viewBox={`0 0 ${PW} ${PH}`}
+              className={classNames('w-full h-auto bg-gray-950 rounded-lg touch-none', k > 1 && 'cursor-grab')}
+              onMouseLeave={() => setHover(null)}
+              onPointerDown={startDrag}
+              onPointerMove={moveDrag}
+              onPointerUp={endDrag}
+              onPointerCancel={endDrag}
+              onDoubleClick={() => setView({ k: 1, x: 0, y: 0 })}
+            >
+              {use3 && (
+                <text x={10} y={18} fill="#6b7280" fontSize={13}>
+                  {panel.label}
+                </text>
+              )}
+              <g transform={`translate(${view.x},${view.y}) scale(${k})`}>
+                {dataset.map(d => (
+                  <circle
+                    key={`d${d.i}`}
+                    cx={pxOf(panel, d)}
+                    cy={pyOf(panel, d)}
+                    r={(byDifficulty && hasDifficulty ? 4.5 : 4) / k}
                     strokeWidth={1 / k}
+                    fill={byDifficulty && hasDifficulty ? difficultyColor(difficulty[d.path]) : '#9ca3af'}
+                    fillOpacity={byDifficulty && hasDifficulty ? 0.85 : 0.35}
+                    stroke={dupIdx.has(d.i) ? '#facc15' : '#9ca3af'}
+                    strokeOpacity={dupIdx.has(d.i) ? 1 : 0.6}
+                    className="cursor-pointer"
+                    onClick={() => !dragged.current && openImageProfile(jobID, d.path)}
+                    onMouseEnter={() =>
+                      showTip(
+                        pi,
+                        panel,
+                        d,
+                        <div className="space-y-1">
+                          {/* eslint-disable-next-line @next/next/no-img-element */}
+                          <img
+                            src={imgSrc(d.path)}
+                            alt=""
+                            className="w-32 h-32 object-contain bg-black rounded"
+                          />
+                          <div className="max-w-[8rem] truncate">{basename(d.path)}</div>
+                          {difficulty[d.path] != null && (
+                            <div className="text-gray-400">difficulty {difficulty[d.path].toFixed(2)}</div>
+                          )}
+                          {dupIdx.has(d.i) && <div className="text-yellow-300">has a near-duplicate</div>}
+                          <div className="text-gray-500">click for its profile</div>
+                        </div>,
+                      )
+                    }
                   />
-                  {/* where the prompt started, before training */}
-                  {shown.length > 1 && (
-                    <circle
-                      cx={scale.x(first.x)}
-                      cy={scale.y(first.y)}
-                      r={4 / k}
-                      fill="none"
-                      stroke={pc(p)}
-                      strokeOpacity={0.7}
-                      strokeWidth={1 / k}
-                    />
-                  )}
-                  {dots.map(pt => (
-                    <circle
-                      key={pt.s.step}
-                      cx={scale.x(pt.x)}
-                      cy={scale.y(pt.y)}
-                      r={(pt.s.step === step ? 6 : 2.5) / k}
-                      fill={pc(p)}
-                      fillOpacity={pt.s.step === step ? 1 : dotAlpha(age(pt.s.step))}
-                      stroke={pt.s.step === step ? '#fff' : 'none'}
-                      strokeWidth={1.5 / k}
-                      onMouseEnter={() =>
-                        setHover({
-                          x: scale.x(pt.x) * k + view.x,
-                          y: scale.y(pt.y) * k + view.y,
-                          content: sampleTip(pt.s),
-                        })
-                      }
-                    />
-                  ))}
-                </g>
-              );
-            })}
-          </g>
-        </svg>
-        <Tooltip hover={hover} />
+                ))}
+                {[...byPrompt.entries()].map(([p, pts]) => {
+                  const shown = pts.filter(pt => pt.s.step <= step);
+                  if (!shown.length) return null;
+                  const first = shown[0];
+                  const dots = shown.filter(pt => age(pt.s.step) <= trail);
+                  return (
+                    <g key={`p${p}`}>
+                      <polyline
+                        points={shown.map(pt => `${pxOf(panel, pt)},${pyOf(panel, pt)}`).join(' ')}
+                        fill="none"
+                        stroke={pc(p)}
+                        strokeOpacity={0.3}
+                        strokeWidth={1 / k}
+                      />
+                      {/* where the prompt started, before training */}
+                      {shown.length > 1 && (
+                        <circle
+                          cx={pxOf(panel, first)}
+                          cy={pyOf(panel, first)}
+                          r={4 / k}
+                          fill="none"
+                          stroke={pc(p)}
+                          strokeOpacity={0.7}
+                          strokeWidth={1 / k}
+                        />
+                      )}
+                      {dots.map(pt => (
+                        <circle
+                          key={pt.s.step}
+                          cx={pxOf(panel, pt)}
+                          cy={pyOf(panel, pt)}
+                          r={(pt.s.step === step ? 6 : 2.5) / k}
+                          fill={pc(p)}
+                          fillOpacity={pt.s.step === step ? 1 : dotAlpha(age(pt.s.step))}
+                          stroke={pt.s.step === step ? '#fff' : 'none'}
+                          strokeWidth={1.5 / k}
+                          onMouseEnter={() => showTip(pi, panel, pt, sampleTip(pt.s))}
+                        />
+                      ))}
+                    </g>
+                  );
+                })}
+              </g>
+            </svg>
+            <Tooltip hover={hoverPanel === pi ? hover : null} />
+          </div>
+        ))}
       </div>
       <p className="text-xs text-gray-500 max-w-3xl">
         Grey = training images, colored = one line per sample prompt, from its first sample (hollow ring) to the
@@ -2015,6 +2088,12 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
             This map predates the t-SNE layout, so only the PCA view is available;{' '}
             <code className="text-gray-500">python ui_scripts/compute_map_layout.py --job {jobName}</code> adds it from
             the cached features.
+          </>
+        )}{' '}
+        {hasZ && shownLayout === 'pca' && (
+          <>
+            <strong className="text-gray-400">3 axes</strong> adds PC3: two points that touch in the first panel are
+            only close in that slice of the space, and the third axis often pulls them apart.
           </>
         )}{' '}
         Samples should move toward the grey cloud and stay spread out. Lines that all converge to one spot mean

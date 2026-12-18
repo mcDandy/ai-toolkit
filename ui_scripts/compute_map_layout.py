@@ -18,6 +18,12 @@ placed by Shepard interpolation of the dataset's own PCA -> t-SNE correspondence
 -- the same "drop it in beside its neighbours" rule training uses for anything
 that arrives after the fit.
 
+The script also adds the map's third axis, z: the leading direction of the cached
+features once the two stored axes are projected out, so the existing x/y keep
+their exact meaning and z only adds to them (the first two axes of a 400-d
+embedding typically carry a quarter of its variance). Dataset images and each
+prompt's first sample get their real score, the rest are interpolated the same way.
+
 The fitted layout is written back into the .npz, so resuming the job afterwards
 keeps exactly these coordinates instead of fitting a different ones.
 """
@@ -73,8 +79,10 @@ def backfill(folder, module, force=False):
         return 'no embedding_map.json'
     with open(map_path, encoding='utf-8') as f:
         data = json.load(f)
-    if not force and 'tsne' in (data.get('layouts') or []):
-        return 'already has the t-SNE layout (use --force)'
+    dataset = data.get('dataset') or []
+    if (not force and 'tsne' in (data.get('layouts') or []) and len(dataset)
+            and all(d.get('z') is not None for d in dataset)):
+        return 'already has the t-SNE layout and the third axis (use --force)'
     if not os.path.exists(state_path):
         return 'no embedding_state.npz to fit the layout from'
 
@@ -91,6 +99,20 @@ def backfill(folder, module, force=False):
     if data.get('space') != 'clip':
         raw = (raw - state['feat_mu']) / state['feat_sigma']
     emb = module._normalize(raw.astype(np.float32))
+
+    # the map's third axis. An older state file has no z_axis stored, and deriving
+    # it from the cached features leaves the two existing axes exactly as they are.
+    z_axis = state.get('z_axis')
+    z_by_path = {}
+    new_z_axis = False
+    if ('mean' in state and 'comps' in state and len(state['comps'])
+            and state['comps'].shape[-1] == emb.shape[1]):
+        new_z_axis = z_axis is None or len(np.asarray(z_axis)) != emb.shape[1]
+        if new_z_axis:
+            z_axis = module._z_axis(emb - state['mean'], state['comps'])
+        if z_axis is not None:
+            z_axis = np.asarray(z_axis, np.float64)
+            z_by_path = {p: float((e - state['mean']) @ z_axis) for p, e in zip(kept, emb)}
 
     base_idx = [int(i) for i in state['base_idx']] if 'base_idx' in state else []
     base_emb = state['base_emb'] if 'base_emb' in state else np.zeros((0, emb.shape[1]), np.float32)
@@ -123,7 +145,6 @@ def backfill(folder, module, force=False):
         ds_xy = dict(zip(kept[: len(emb)], xy[: len(emb)]))
         base_xy = {i: xy[len(emb) + o] for o, i in enumerate(base_idx)}
 
-    dataset = data.get('dataset') or []
     known = [d for d in dataset if d['path'] in ds_xy]
     if not known:
         return 'the cached layout does not cover this dataset (use --force)'
@@ -131,17 +152,31 @@ def backfill(folder, module, force=False):
     dst = np.array([ds_xy[d['path']] for d in known], np.float64)
     warped = _shepard(src, dst, np.array([[d['x'], d['y']] for d in dataset], np.float64))
 
+    # the dataset's own (x, y) -> z correspondence, which is what lets us score the
+    # samples: their features were never cached, only their position on the map
+    with_z = [d for d in dataset if d['path'] in z_by_path]
+    z_src = np.array([[d['x'], d['y']] for d in with_z], np.float64) if with_z else np.zeros((0, 2))
+    z_dst = np.array([[z_by_path[d['path']]] for d in with_z], np.float64) if with_z else np.zeros((0, 1))
+
     exact = 0
     for i, d in enumerate(dataset):
         xy_i = ds_xy.get(d['path'], warped[i])
         d['tx'], d['ty'] = float(xy_i[0]), float(xy_i[1])
+        if d['path'] in z_by_path:
+            d['z'] = round(z_by_path[d['path']], 4)
     sample_xy = _shepard(src, dst, np.array([[s['x'], s['y']] for s in samples], np.float64))
+    sample_z = _shepard(z_src, z_dst, np.array([[s['x'], s['y']] for s in samples], np.float64)) if len(z_src) else None
     for i, s in enumerate(samples):
-        if s['prompt_idx'] in base_xy and s['step'] == first_step.get(s['prompt_idx']):
+        first = s['prompt_idx'] in base_xy and s['step'] == first_step.get(s['prompt_idx'])
+        if first:
             xy_i, exact = base_xy[s['prompt_idx']], exact + 1
         else:
             xy_i = sample_xy[i]
         s['tx'], s['ty'] = float(xy_i[0]), float(xy_i[1])
+        if sample_z is not None:
+            # a prompt's first sample is its anchor image, so that one is exact too
+            anchor = z_by_path.get(kept[s['prompt_idx']]) if first and s['prompt_idx'] < len(kept) else None
+            s['z'] = round(anchor if anchor is not None else float(sample_z[i, 0]), 4)
 
     # samples recovered from an older run's images are merged in by the API, so
     # they need coordinates too or they vanish from the t-SNE view
@@ -152,8 +187,13 @@ def backfill(folder, module, force=False):
         rec_samples = rec.get('samples') or []
         points = [[s['x'], s['y']] for s in rec_samples]
         if rec_samples and points:
-            for s, xy_i in zip(rec_samples, _shepard(src, dst, np.array(points, np.float64))):
-                s['tx'], s['ty'] = float(xy_i[0]), float(xy_i[1])
+            pts = np.array(points, np.float64)
+            rec_xy = _shepard(src, dst, pts)
+            rec_z = _shepard(z_src, z_dst, pts) if len(z_src) else None
+            for j, s in enumerate(rec_samples):
+                s['tx'], s['ty'] = float(rec_xy[j, 0]), float(rec_xy[j, 1])
+                if rec_z is not None:
+                    s['z'] = round(float(rec_z[j, 0]), 4)
             recovered = len(rec_samples)
             _write_map(recovered_path, rec)
 
@@ -162,22 +202,27 @@ def backfill(folder, module, force=False):
     ordered.update({k: v for k, v in data.items() if k not in ordered})
     _write_map(map_path, ordered)
 
-    if not reusable:
-        # keep the layout so a resumed run reuses it instead of refitting
-        state.update(
-            nl_ref=np.concatenate([emb, base_emb]) if len(base_emb) else emb,
-            nl_xy=xy,
-            nl_ds_paths=np.array(kept[: len(emb)]),
-            nl_ds_xy=xy[: len(emb)],
-            nl_base_idx=np.array(base_idx, dtype=np.int64),
-            nl_base_xy=np.stack([base_xy[i] for i in base_idx]) if base_idx else np.zeros((0, 2), np.float32),
-            base_step=np.array([first_step.get(i, -1) for i in base_idx], dtype=np.int64),
-        )
+    if not reusable or new_z_axis:
+        if not reusable:
+            # keep the layout so a resumed run reuses it instead of refitting
+            state.update(
+                nl_ref=np.concatenate([emb, base_emb]) if len(base_emb) else emb,
+                nl_xy=xy,
+                nl_ds_paths=np.array(kept[: len(emb)]),
+                nl_ds_xy=xy[: len(emb)],
+                nl_base_idx=np.array(base_idx, dtype=np.int64),
+                nl_base_xy=np.stack([base_xy[i] for i in base_idx]) if base_idx else np.zeros((0, 2), np.float32),
+                base_step=np.array([first_step.get(i, -1) for i in base_idx], dtype=np.int64),
+            )
+        if new_z_axis and z_axis is not None:
+            state['z_axis'] = np.asarray(z_axis, np.float32)
         np.savez(state_path, **state)
 
     return (
         f'{len(dataset)} dataset + {len(samples)} sample points '
-        f'({exact} at their fitted position, {recovered} recovered) in {time.time() - started:.1f}s'
+        f'({exact} at their fitted position, {recovered} recovered)'
+        + (', third axis added' if new_z_axis else (', third axis reused' if z_by_path else ''))
+        + f' in {time.time() - started:.1f}s'
     )
 
 

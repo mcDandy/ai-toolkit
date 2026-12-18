@@ -99,6 +99,25 @@ def _spread(xy: np.ndarray) -> np.ndarray:
     return (xy / max(radius, 1e-9)).astype(np.float32)
 
 
+def _z_axis(centered: np.ndarray, comps: np.ndarray) -> Optional[np.ndarray]:
+    """The third map axis: the leading direction of `centered` once the two stored
+    axes are projected out. Derived rather than refitted so that a cache written
+    before the third axis existed keeps its exact x/y, with z only adding to them."""
+    if centered.ndim != 2 or centered.shape[0] < 3 or comps.ndim != 2:
+        return None
+    basis = comps[:2]
+    resid = centered - (centered @ basis.T) @ basis
+    try:
+        _, sigma, vt = np.linalg.svd(resid, full_matrices=False)
+    except np.linalg.LinAlgError:
+        return None
+    if not len(vt) or sigma[0] <= 1e-9:
+        return None
+    axis = vt[0] - (vt[0] @ basis.T) @ basis
+    norm = float(np.linalg.norm(axis))
+    return (axis / norm).astype(np.float32) if norm > 1e-9 else None
+
+
 def _tsne(dist_sq: np.ndarray, perplexity: float = 30.0, iters: int = 300,
           exaggeration_until: int = 50, seed: int = 0) -> np.ndarray:
     """Plain t-SNE on a squared-distance matrix, centred and scaled. Deterministic.
@@ -327,6 +346,8 @@ class EmbeddingMap:
         self.feat_sigma: Optional[np.ndarray] = None
         self.mean: Optional[np.ndarray] = None
         self.comps: Optional[np.ndarray] = None
+        # the third map axis, so the 2D view is not hiding as much as it looks like
+        self.z_axis: Optional[np.ndarray] = None
         # the second, nonlinear layout: the embeddings it was fitted on and its
         # coordinates, plus the fitted coordinates of the dataset images (by
         # path, since the dataset list itself can change between runs) and of
@@ -365,6 +386,8 @@ class EmbeddingMap:
                     if state['mean'].size:
                         self.feat_mu, self.feat_sigma = state['feat_mu'], state['feat_sigma']
                         self.mean, self.comps = state['mean'], state['comps']
+                        if 'z_axis' in state and state['z_axis'].size == self.comps.shape[-1]:
+                            self.z_axis = state['z_axis']
                         if self.comps.ndim == 2:
                             for i, e in zip(state['base_idx'].tolist(), state['base_emb']):
                                 self.base_emb[int(i)] = e
@@ -415,6 +438,7 @@ class EmbeddingMap:
             feat_sigma=self.feat_sigma if self.feat_sigma is not None else empty,
             mean=self.mean if self.mean is not None else empty,
             comps=self.comps if self.comps is not None else empty,
+            z_axis=self.z_axis if self.z_axis is not None else empty,
             base_idx=np.array(base_idx, dtype=np.int64),
             base_emb=np.stack([self.base_emb[i] for i in base_idx]) if base_idx
             else np.zeros((0, dim), np.float32),
@@ -447,6 +471,13 @@ class EmbeddingMap:
 
     def _project(self, emb: np.ndarray) -> np.ndarray:
         return (emb - self.mean) @ self.comps.T
+
+    def _project_z(self, emb: np.ndarray) -> Optional[np.ndarray]:
+        """The third axis, when the map has one. Separate from `_project` so the
+        x/y pair stays exactly what the older caches were written with."""
+        if self.z_axis is None or self.mean is None:
+            return None
+        return (emb - self.mean) @ self.z_axis
 
     def _project_nl(self, emb: np.ndarray) -> Optional[np.ndarray]:
         """Coordinates in the nonlinear layout for embeddings that were not part
@@ -549,7 +580,7 @@ class EmbeddingMap:
             self.mean.size != dim or self.comps is None or self.comps.ndim != 2 or self.comps.shape[1] != dim
         ):
             print("[training_insights] embedding dimensions changed; refitting the dataset map")
-            self.feat_mu = self.feat_sigma = self.mean = self.comps = None
+            self.feat_mu = self.feat_sigma = self.mean = self.comps = self.z_axis = None
             self.nl_ref = self.nl_xy = self.nl_ds_xy = None
             self.nl_ds_paths = []
             self.nl_base_xy.clear()
@@ -570,8 +601,14 @@ class EmbeddingMap:
             if comps.shape[0] < 2:
                 comps = np.concatenate([comps, np.zeros((2 - comps.shape[0], fit.shape[1]), np.float32)])
             self.comps = comps.astype(np.float32)
+            self.z_axis = vt[2].astype(np.float32) if vt.shape[0] > 2 else None
         self.dataset_emb = self._to_emb(self.dataset_raw) if len(self.dataset_raw) else \
             np.zeros((0, dim), np.float32)
+        # a cache written before the third axis existed gets it here, from the
+        # features already on disk, so resuming a run needs no refit
+        if self.z_axis is None and self.mean is not None and self.comps is not None \
+                and len(self.dataset_emb) > 2:
+            self.z_axis = _z_axis(self.dataset_emb - self.mean, self.comps)
 
         sample_emb = self._to_emb(sample_raw)
         for (i, _), e in zip(files, sample_emb):
@@ -593,6 +630,7 @@ class EmbeddingMap:
         logs = {}
         sim = sample_emb @ self.dataset_emb.T if len(self.dataset_emb) else None
         xy = self._project(sample_emb)
+        sample_z = self._project_z(sample_emb)
         nl = self._project_nl(sample_emb)
         for row, (i, path) in enumerate(files):
             entry = {
@@ -604,6 +642,8 @@ class EmbeddingMap:
                 'base_drift': float(1.0 - np.dot(sample_emb[row], self.base_emb[i])),
                 'control': i in controls,
             }
+            if sample_z is not None:
+                entry['z'] = float(sample_z[row])
             if nl is not None:
                 # a prompt's first sample kept its fitted spot in the layout;
                 # everything after it is dropped in by its nearest neighbours
@@ -643,10 +683,13 @@ class EmbeddingMap:
         self.samples.sort(key=lambda s: (s['step'], s['prompt_idx']))
 
         dataset_xy = self._project(self.dataset_emb) if len(self.dataset_emb) else np.zeros((0, 2))
+        dataset_z = self._project_z(self.dataset_emb) if len(self.dataset_emb) else None
         dataset_nl = self._dataset_nl(self.dataset_emb)
         dataset = []
         for i, p in enumerate(self.dataset_paths):
             point = {'path': p, 'x': float(dataset_xy[i, 0]), 'y': float(dataset_xy[i, 1])}
+            if dataset_z is not None:
+                point['z'] = float(dataset_z[i])
             if dataset_nl is not None:
                 point['tx'] = float(dataset_nl[i, 0])
                 point['ty'] = float(dataset_nl[i, 1])
