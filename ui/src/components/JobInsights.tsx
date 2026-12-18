@@ -1905,14 +1905,19 @@ function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | n
             ))}
           </div>
         )}
-        {hasZ && shownLayout === 'pca' && (
+        {hasZ && (
           <div className="flex items-center gap-1">
             <span className="text-gray-500">axes</span>
             {[2, 3].map(n => (
               <button
                 key={n}
                 type="button"
-                onClick={() => setAxes3(n === 3)}
+                // the third axis is a PCA one, so asking for three means leaving t-SNE
+                title={n === 3 ? 'PC3 is a PCA axis: this also switches the layout to PCA' : undefined}
+                onClick={() => {
+                  setAxes3(n === 3);
+                  if (n === 3) setLayout('pca');
+                }}
                 className={classNames(
                   'px-2 py-0.5 rounded border transition-colors',
                   (n === 3) === use3
