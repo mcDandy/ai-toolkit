@@ -1680,7 +1680,7 @@ const TRAILS = [
 
 type MapLayout = 'pca' | 'tsne';
 
-function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobID: string }) {
+function EmbeddingMapPlot({ data, jobID, jobName }: { data: EmbeddingMapData | null; jobID: string; jobName: string }) {
   const steps = useMemo(() => [...new Set((data?.samples ?? []).map(s => s.step))].sort((p, q) => p - q), [data]);
   const stepPos = useMemo(() => new Map(steps.map((s, i) => [s, i])), [steps]);
   const [stepIdx, setStepIdx] = useState<number | null>(null);
@@ -2003,12 +2003,18 @@ function EmbeddingMapPlot({ data, jobID }: { data: EmbeddingMapData | null; jobI
         {data.space === 'clip'
           ? `CLIP space (${data.model}): positions reflect content.`
           : "the model's own VAE latent space (the dataset's cached latents): positions reflect layout and colour."}{' '}
-        {hasTsne && (
+        {hasTsne ? (
           <>
             <strong className="text-gray-400">PCA</strong> is the straight projection, so a sample that resembles
             nothing in the dataset stays outside the cloud. <strong className="text-gray-400">t-SNE</strong> pulls the
             cloud apart so the neighbourhoods show; samples added after the fit are dropped in beside their nearest
             training images.
+          </>
+        ) : (
+          <>
+            This map predates the t-SNE layout, so only the PCA view is available;{' '}
+            <code className="text-gray-500">python ui_scripts/compute_map_layout.py --job {jobName}</code> adds it from
+            the cached features.
           </>
         )}{' '}
         Samples should move toward the grey cloud and stay spread out. Lines that all converge to one spot mean
@@ -2652,7 +2658,7 @@ export default function JobInsights({ job }: Props) {
       </section>
       <section className="bg-gray-900 rounded-lg p-4 space-y-2">
         <h2 className="text-lg font-semibold uppercase text-gray-500">Samples vs. dataset</h2>
-        <EmbeddingMapPlot data={files?.embeddingMap ?? null} jobID={job.id} />
+        <EmbeddingMapPlot data={files?.embeddingMap ?? null} jobID={job.id} jobName={job.name} />
         <DuplicatesList data={files?.embeddingMap ?? null} jobID={job.id} />
       </section>
     </div>
